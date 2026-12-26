@@ -30,13 +30,13 @@ a code change in one selects the suite, and a testset in one is part of the suit
 A suite of `@testitem`s (TestItems, ReTestItems) works too: pass its directory as `--tests`.
 
 - Every `@testitem` in a `.jl` file of the directory is a testset, known by its name.
-- Each function, type and macro of a shared setup (`@testsetup module`, `@testmodule`,
-  `@testsnippet`) is a test helper. A change to one selects the test items that use it.
+- Each function of a shared setup (`@testsetup module`, `@testmodule`, `@testsnippet`) is a test
+  helper. A change to one selects the test items that use it.
 - The setup's other code runs for every test item that names the setup, so a change to it
   selects them all.
 - The runner gets one regex that matches the bare names of the selected items, as
   `ReTestItems.runtests(; name)` takes it. A change to the runner selects every test item.
-- The directory may hold no source directory, and a static build needs an entry file.
+- The directory may not overlap a source directory, and a static build needs an entry file.
 
 ## Usage
 

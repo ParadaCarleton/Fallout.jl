@@ -689,8 +689,8 @@ function test_item_fixture(root::AbstractString)::Nothing
     write_file(root, "scripts/inner.jl", "inner() = 1\n")
     write_file(root, "scripts/outer.jl", "include(\"inner.jl\")\n")
     write_file(root, "test/runtests.jl", "run_items() = nothing\n")
-    write_file(root, "test/syntax.jl", "f( = 1 # no @testitem\n")
-    write_file(root, "test/setups.jl", "@testsetup module Shared\nusing Test\nvalue() = 1\nother() = 1\nconst READY = true\nend\n@testmodule Lent begin\nlent() = 1\nend\n@testsnippet Snippet begin\nsnippet = 1\nend\n")
+    write_file(root, "test/syntax.jl", "#=\n@testitem\n=#\nf( = 1 \"@testsetup\"\n")
+    write_file(root, "test/setups.jl", "@testsetup module Shared\nusing Test\nvalue() = 1\nother() = 1\nconst READY = true\nstruct Unused\n    field::Int\nend\nend\n@testmodule Lent begin\nlent() = 1\nend\n@testsnippet Snippet begin\nsnippet = 1\nend\n")
     write_file(
         root,
         "test/a_tests.jl",
@@ -770,6 +770,8 @@ end
     @test selected_names(root, "test/setups.jl", "using Test", "import Test") == ["shared"]
     @test selected_names(root, "test/setups.jl", "READY = true", "READY = false") == ["shared"]
     @test selected_names(root, "test/setups.jl", "module Shared", "module Renamed") == ["shared"]
+    @test selected_names(root, "test/setups.jl", "module Shared", "module Shared # note") == String[]
+    @test selected_names(root, "test/setups.jl", "field::Int", "field::Absent") == ["shared"]
     @test selected_names(root, "test/setups.jl", "lent() = 1", "lent() = 2") == ["lent"]
     @test selected_names(root, "test/setups.jl", "snippet = 1", "snippet = 2") == ["snippet"]
 
@@ -831,8 +833,24 @@ end
     write_file(root, "tools/run", "")
     @test Fallout.code_changes(root, commit, layout, "tools/run", sources, ".") == ["tools/run"]
     rm(joinpath(root, "tools/run"))
-    whole = Fallout.Layout(:items, ".", "", "")
-    @test_throws "holds a source directory" Fallout.require_committed(root, commit, whole, "tools/run", sources, ".")
+    for tests in (".", "src", "src/test")
+        overlapping = Fallout.Layout(:items, tests, "", "")
+        @test_throws "overlaps a source directory" Fallout.require_committed(root, commit, overlapping, "tools/run", sources, ".")
+    end
+    # A script keeps every changed file it leads to, however deep.
+    write_file(root, "scripts/outer.jl", "include(\"inner.jl\")\nread(\"data/rows.csv\")\n")
+    write_file(root, "scripts/inner.jl", "read(\"data/unread.csv\")\n")
+    origins = Fallout.naming_files(Fallout.Snapshot(root, ""), sources, ["data/rows.csv", "data/unread.csv"])
+    @test origins["scripts/outer.jl"] == Set(["data/rows.csv", "data/unread.csv"])
+    git_run(root, "checkout", "-q", "scripts")
+    # A test that includes a script which lists the package's names is static analysis.
+    write_file(root, "scripts/inner.jl", "names(P; all = true)\n")
+    git_run(root, "add", "-A")
+    @test Fallout.analysis_files(Fallout.Snapshot(root, ""), Fallout.Located[]) == ["scripts/inner.jl"]
+    write_file(root, "scripts/outer.jl", "names(P; all = true)\n")
+    names_map = read_map(joinpath(root, "map.toml"))
+    @test issubset(["package script", "script"], names_in(select_testsets(root, names_map, names_map.commit, "")))
+    git_run(root, "reset", "-q", "--hard")
     git_run(root, "config", "grep.patternType", "absent")
     @test_throws "git grep failed" Fallout.naming_files(Fallout.Snapshot(root, ""), sources, ["data/rows.csv"])
     git_run(root, "config", "--unset", "grep.patternType")
@@ -853,6 +871,9 @@ end
     @test names_file("read(\"\$folder/a.csv\")", "data/a.csv")
     @test names_file("read(\"\$(folder())/a.csv\")", "data/a.csv")
     @test names_file("read(\"a.csv\")", "a.csv")
+    @test names_file("read(\"/home/me/a.csv\")", "a.csv")
+    @test names_file("read(\"../here/a.csv\")", "a.csv")
+    @test !names_file("read(\"archive/a.csv\")", "a.csv")
     @test !names_file("read(\"archive/a.csv\")", "data/a.csv")
     @test !names_file("read(\"data.csv\")", "data/a.csv")
     @test names_file("read(\"/home/data/a.csv\")", "data/a.csv")

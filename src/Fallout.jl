@@ -209,21 +209,23 @@ setup_call(node::JS.SyntaxNode)::Bool = JS.kind(node) == K"macrocall" && called_
 """
     setup_items(node, scope)
 
-The items of the shared test setup that `node` defines. Each function, type and macro in its
-body is an item of its own, as at the top level of a test file. The rest runs for every test
-that names the setup: the setup's first line, its assignments and its calls define its name.
+The items of the shared test setup that `node` defines. Each function in its body is an item of
+its own, as at the top level of a test file. The rest runs for every test that names the setup,
+so the setup's first line, types, assignments and calls define its name too.
 """
 function setup_items(node::JS.SyntaxNode, scope::AbstractString)::Vector{Item}
     arguments = JS.children(node)[2:end]
     parts = JS.kind(first(arguments)) == K"module" ? JS.children(first(arguments)) : arguments
     name = String(JS.sourcetext(first(part for part in parts if JS.kind(part) == K"Identifier")))
     line = first_line(node)
-    declaration = Item(:binding, name, [name], line, line, 0, -1, Set{String}(), String[], "", scope, String(first(eachsplit(JS.sourcetext(node), '\n'))))
+    module_words = JS.kind(first(arguments)) == K"module" ? ("module ", " end") : ("", "")
+    text = string("@", called_macro(node), " ", first(module_words), name, last(module_words))
+    declaration = Item(:binding, name, [name], line, line, 0, -1, Set{String}(), String[], "", scope, text)
     inner = collect(Item, Iterators.flatten((node_items(part, 0:-1, scope) for part in JS.children(last(parts)))))
-    return vcat(declaration, [item.kind == :function || !isempty(item.name) ? item : also_defining(item, name) for item in inner])
+    return vcat(declaration, [item.kind == :function ? item : also_defining(item, name) for item in inner])
 end
 
-"The nameless `item` as a definition of `name`, beside the names it binds."
+"The `item` as a definition of `name` too, beside the names it binds."
 also_defining(item::Item, name::AbstractString)::Item = Item(
     :binding, name, vcat(name, item.keys), item.first, item.last, item.doc_first, item.doc_last,
     item.mentions, item.includes, "", item.scope, item.text,
@@ -605,8 +607,16 @@ function tests_directory(layout::Layout)::String
     return layout.kind == :items ? layout.tests : dirname(layout.tests)
 end
 
-"A line that every file defining a test item or a shared test setup holds."
-const TEST_ITEM_TEXT = r"^[ \t]*@test(?:item|setup|module|snippet)\b"m
+"Whether `text` calls a macro that defines a test item or a shared test setup, outside comments and strings."
+function holds_test_items(text::AbstractString)::Bool
+    names = ("testitem", SETUP_MACROS...)
+    if !any(name -> occursin(string("@", name), text), names)
+        return false
+    end
+    # A string or a comment is one token, so an `@` token is a macro call's.
+    words = [JS.untokenize(token, text) for token in JS.tokenize(text)]
+    return any(((sign, word),) -> sign == "@" && word in names, zip(words, Iterators.drop(words, 1)))
+end
 
 "The test items of a snapshot, laid out as `layout` says."
 function test_items(snapshot::Snapshot, layout::Layout)::Vector{Located}
@@ -619,7 +629,7 @@ function test_items(snapshot::Snapshot, layout::Layout)::Vector{Located}
     # Any other file of the directory (a script, a fixture that does not parse) is one its readers name.
     texts = [path => read_file(snapshot, path) for path in snapshot_source_files(snapshot, [layout.tests])]
     return Located[
-        Located(path, item) for (path, text) in texts if occursin(TEST_ITEM_TEXT, text)
+        Located(path, item) for (path, text) in texts if holds_test_items(text)
             for item in source_items(text, label(snapshot, path))
     ]
 end
@@ -933,12 +943,15 @@ functions run, and the item names the file, so this `pkgdir` or `pathof` is no s
 """
 const NAMED_INCLUDE = r"\binclude\(\s*joinpath\((?:\s*dirname\()*\s*(?:pkgdir|pathof)\([^()]*\)[\s)]*(?:,\s*\"[^\"$]*\"\s*)+,?\s*\)\s*\)"
 
+"A call that lists a module's names, the private ones included."
+const LISTED_NAMES = r"\bnames\([^()]*all\s*=\s*true"
+
 "Whether `item` reads or analyses code: a marker name, or listing a module's names (`names(mod; all = true)`)."
 function static_item(item::Item)::Bool
     located = ("pkgdir", "pathof")
     return any(marker -> marker in STATIC_MARKERS && !(marker in located), item.mentions) ||
         !isdisjoint(item.mentions, located) && occursin(r"\b(?:pkgdir|pathof)\b", replace(item.text, NAMED_INCLUDE => "")) ||
-        occursin(r"\bnames\([^()]*all\s*=\s*true", item.text)
+        occursin(LISTED_NAMES, item.text)
 end
 
 """
@@ -1379,10 +1392,10 @@ function select_testsets(
 end
 
 """
-The change from one tree to another as a selection reads it: the changed files, each with its
-class and (unless the change runs the full suite) its delta, both snapshots, the new tree's
-test items, the changed files outside the sources with the scripts that name them
-(`naming_files`), and the reasons the change runs the full suite.
+The change from one tree to another as a selection reads it. Each changed file has a class, and
+a delta unless the change runs the full suite. `files` are the changed files outside the
+sources, with the scripts that name them (`naming_files`). `full` lists the reasons to run the
+full suite.
 """
 struct ChangeSet
     changes::Vector{FileChange}
@@ -1498,7 +1511,31 @@ function selection_context(
     if map.layout.kind == :suites
         suites = suite_files(new_snapshot, map.layout.suites, map.layout.suite_pattern)
     end
-    return SelectionContext(map, old_sources, new_tests, suites, runnable)
+    return SelectionContext(map, old_sources, new_tests, suites, runnable, analysis_files(new_snapshot, new_tests))
+end
+
+"""
+    analysis_files(snapshot, tests)
+
+The `.jl` files that analyse code and hold none of the test items `tests`. A test that includes
+one is static analysis. Listing a folder or finding a package's own is not, in a script.
+"""
+function analysis_files(snapshot::Snapshot, tests::AbstractVector{Located})::Vector{String}
+    markers = setdiff(STATIC_MARKERS, ("pkgdir", "pathof", "readdir", "walkdir"))
+    tested = Set(located.path for located in tests)
+    lists_names(item) = occursin(LISTED_NAMES, item.text)
+    return [
+        path for path in files_holding(snapshot, vcat(collect(markers), "names("))
+            if !(path in tested) && parses(read_file(snapshot, path)) &&
+            any(item -> !isdisjoint(item.mentions, markers) || lists_names(item), items_at(snapshot, path, true))
+    ]
+end
+
+"Whether `text` parses as Julia."
+function parses(text::AbstractString)::Bool
+    stream = JS.ParseStream(text)
+    JS.parse!(stream; rule = :all)
+    return !JS.any_error(stream)
 end
 
 """
@@ -1539,6 +1576,7 @@ struct SelectionContext
     runnable::Set{String}
     test_binders::Vector{Located}
     static_names::Set{String}
+    analysis_files::Vector{String}
 end
 
 function SelectionContext(
@@ -1547,6 +1585,7 @@ function SelectionContext(
         new_tests::AbstractVector{Located},
         suite_files::AbstractDict{String, Set{String}},
         runnable::AbstractSet{String},
+        analysis_files::AbstractVector{<:AbstractString},
     )::SelectionContext
     test_binders = [
         located
@@ -1556,7 +1595,7 @@ function SelectionContext(
     static_names = static_closure(Set{String}(), test_binders)
     return SelectionContext(
         map, collect(Located, old_sources), collect(Located, new_tests),
-        Dict{String, Set{String}}(suite_files), Set{String}(runnable), test_binders, static_names,
+        Dict{String, Set{String}}(suite_files), Set{String}(runnable), test_binders, static_names, String[analysis_files...],
     )
 end
 
@@ -1573,13 +1612,21 @@ function names_file(text::AbstractString, path::AbstractString)::Bool
         return false
     end
     written = Regex("(?<![\\w.-])((?:\\\$?[\\w.-]+/)*)" * quoted(name) * "(?![\\w-]|\\.\\w)")
-    return any(found -> folders_agree(split(found[1], '/'; keepempty = false), folders), eachmatch(written, text))
+    return any(eachmatch(written, text)) do found
+        # Only a path that starts elsewhere (an absolute or computed one) can hold more folders than the file's.
+        anchored = found.offset > 1 && text[prevind(text, found.offset)] == '/'
+        parts = split(found[1], '/'; keepempty = false)
+        return folders_agree(parts, folders) && (anchored || length(parts) <= length(folders) || any(relative_part, parts))
+    end
 end
+
+"Whether a folder of a written path is relative or computed."
+relative_part(part::AbstractString)::Bool = part in (".", "..") || startswith(part, '$')
 
 "Whether the folders `written` in a path can be the last of `folders`. A name with a space shows only its end."
 function folders_agree(written::AbstractVector{<:AbstractString}, folders::AbstractVector{<:AbstractString})::Bool
     for (part, folder) in zip(reverse(written), reverse(folders))
-        if part in (".", "..") || startswith(part, '$')
+        if relative_part(part)
             return true
         end
         if !endswith(folder, part)
@@ -1607,19 +1654,19 @@ function naming_files(
     known = Dict{String, Set{String}}(file => Set([file]) for file in files)
     fresh = copy(known)
     while !isempty(fresh)
-        candidates = [
-            path for path in files_holding(snapshot, unique(basename.(keys(fresh))))
-                if !haskey(known, path) && !any(within(path, dir) for dir in sources)
-        ]
         found = Dict{String, Set{String}}()
-        for path in candidates
+        for path in files_holding(snapshot, unique(basename.(keys(fresh))))
+            if any(within(path, dir) for dir in sources)
+                continue
+            end
             text = read_file(snapshot, path)
-            origins = [origin for (file, origin) in fresh if names_file(text, file)]
-            if !isempty(origins)
-                found[path] = union(origins...)
+            origins = union(Set{String}(), (origin for (file, origin) in fresh if names_file(text, file))...)
+            gained = setdiff(origins, get(known, path, Set{String}()))
+            if !isempty(gained)
+                found[path] = gained
             end
         end
-        merge!(known, found)
+        mergewith!(union, known, found)
         fresh = found
     end
     return known
@@ -1670,9 +1717,9 @@ end
 """
     select_deltas(context, source_deltas, test_deltas, files, any_jl)
 
-The selection for a change that is not a full-suite one, given its source and test deltas, the
-the other files it changes (`naming_files`), and whether it changes any `.jl` file. The rules are
-those of `select_testsets`.
+The selection for a change that is not a full-suite one, by the rules of `select_testsets`.
+`files` are the other files it changes (`naming_files`). `any_jl` tells whether it changes any
+`.jl` file.
 """
 function select_deltas(
         context::SelectionContext,
@@ -1917,7 +1964,10 @@ function select_deltas(
         located.item.name => STATIC_ANALYSIS_REASON
             for located in new_testsets
             if any_jl &&
-            (static_item(located.item) || !isdisjoint(located.item.mentions, static_names))
+            (
+                static_item(located.item) || !isdisjoint(located.item.mentions, static_names) ||
+                any(file -> names_file(located.item.text, file), context.analysis_files)
+            )
     ]
     weak_reasons = [name => PARTIAL_COVERAGE_REASON * entry.status for (name, entry) in map.testsets if any_jl && entry.status != "ok"]
 
@@ -2663,8 +2713,8 @@ function require_committed(
         sources::AbstractVector{<:AbstractString},
         project::AbstractString,
     )::Nothing
-    if layout.kind == :items && any(within(dir, layout.tests) for dir in sources)
-        error("the tests directory ", layout.tests, " holds a source directory: name the tests' own directory")
+    if layout.kind == :items && any(within(dir, layout.tests) || within(layout.tests, dir) || dir == layout.tests for dir in sources)
+        error("the tests directory ", layout.tests, " overlaps a source directory: a file is a test or a source")
     end
     uncommitted = code_changes(root, commit, layout, runner, sources, project)
     if !isempty(uncommitted)
