@@ -473,8 +473,7 @@ looked_up(::AbstractDict{<:Integer}, @nospecialize(::Any))::Nothing = nothing
 
 """The value of an operand that is a global, a literal module or an earlier statement in `globals`; `nothing` for any other."""
 operand(globals::AbstractDict{<:Integer}, part::Core.SSAValue)::Any = get(globals, part.id, nothing)
-operand(::AbstractDict{<:Integer}, part::Module)::Module = part
-operand(::AbstractDict{<:Integer}, @nospecialize(part::Any))::Any = resolved(Main, part)
+operand(::AbstractDict{<:Integer}, @nospecialize(part::Any))::Any = part isa Module ? part : resolved(Main, part)
 
 """Add the callable types that `part` of a method's lowered code names to `found`."""
 function mention!(found::Base.IdSet{Any}, code::Code, part::Expr)::Nothing
@@ -721,10 +720,8 @@ end
 
 """Give an instance's node its definition, edges and links."""
 function connect!(graph::CodeGraph, queue::AbstractVector, node::Node, instance::Core.MethodInstance, code::Code, index::MethodIndex)::Nothing
-    method = instance.def
-    if !(method isa Method)
-        return nothing
-    end
+    # Calls lead to methods alone: only a top-level thunk has a module here, and nothing calls one.
+    method = instance.def::Method
     node.definition = definition_number(code, method)
     types = Base.IdSet{Any}()
     inner_types!(types, instance.specTypes)
