@@ -1,5 +1,6 @@
 const COMPILED_PACKAGE = """
 module CompiledFixture
+using WorkloadFixture: @compile_workload
 struct Point
     x::Int
     Point(x) = new(x)
@@ -58,9 +59,15 @@ only_precompiled() = 1
 macro in_workload()
     return :(only_precompiled())
 end
-macro compile_workload(body)
-    return nothing
+@compile_workload begin
+    @in_workload
+    only_precompiled()
 end
+nested_seed!() = (DEFAULTS[] += 1)
+macro seed_nested()
+    return :(nested_seed!())
+end
+nested_ready() = 1
 struct Tagged{Tag} end
 (tagged::Tagged)(x) = x
 const TAGGED_HERE, TAGGED_ELSEWHERE = Tagged{:here}(), Tagged{:elsewhere}()
@@ -149,6 +156,11 @@ using CompiledFixture
 through_setup() = CompiledFixture.plain(3)
 const READY = CompiledFixture.eager()
 CompiledFixture.@seed_fixture
+module Seed
+import CompiledFixture
+CompiledFixture.@seed_nested
+const READY = CompiledFixture.nested_ready()
+end
 end
 @testitem "plain" begin
     CompiledFixture.nested(1)
@@ -253,7 +265,11 @@ end
 @testset "a map from the code that a run of the suite compiled" begin
     root = mktempdir()
     git_run(root, "init", "-q")
-    write_file(root, "Project.toml", "name = \"CompiledFixture\"\nuuid = \"f0000000-0000-4000-8000-000000000003\"\n")
+    workload = "f0000000-0000-4000-8000-000000000004"
+    write_file(root, "Project.toml", "name = \"CompiledFixture\"\nuuid = \"f0000000-0000-4000-8000-000000000003\"\n[deps]\nWorkloadFixture = \"$workload\"\n")
+    write_file(root, "Manifest.toml", "manifest_format = \"2.0\"\n[[deps.WorkloadFixture]]\npath = \"WorkloadFixture\"\nuuid = \"$workload\"\nversion = \"0.1.0\"\n")
+    write_file(root, "WorkloadFixture/Project.toml", "name = \"WorkloadFixture\"\nuuid = \"$workload\"\nversion = \"0.1.0\"\n")
+    write_file(root, "WorkloadFixture/src/WorkloadFixture.jl", "module WorkloadFixture\nmacro compile_workload(body)\n    return nothing\nend\nend\n")
     write_file(root, "src/CompiledFixture.jl", COMPILED_PACKAGE)
     write_file(root, "test/items.jl", COMPILED_ITEMS)
     write_file(root, ".gitignore", "maps/\n")
@@ -292,8 +308,8 @@ end
     @test "(adder::Adder)(x)" in reach("callable")
     @test !("(adder::Adder)(x)" in reach("stored"))
     @test issubset(["run_all(xs,f::F)where{F}", "callback(x)"], reach("closure"))
-    @test issubset(["plain(x)", "eager()", "seed_fixture!()"], reach("setup"))
-    @test !("seed_fixture!()" in reach("plain"))
+    @test issubset(["plain(x)", "eager()", "seed_fixture!()", "nested_seed!()", "nested_ready()"], reach("setup"))
+    @test isdisjoint(["seed_fixture!()", "nested_seed!()", "nested_ready()"], reach("plain"))
     @test issubset(["from_rules()", "make_rule()"], reach("loaded"))
     @test issubset(["from_table(x)", "stored(x)"], reach("table"))
     @test !("eager()" in reach("plain"))
@@ -352,6 +368,13 @@ end
     @test names_in(select_testsets(root, map, map.commit, "")) == ["failed", "repeated", "task"]
     write_file(root, "src/CompiledFixture.jl", replace(source, "overloaded(x::String) = 2" => "overloaded(x::String) = 5"))
     @test names_in(select_testsets(root, map, map.commit, "")) == ["both", "failed", "repeated"]
+    # Only a precompile workload runs this macro and this function.
+    for edit in ("only_precompiled() = 1" => "only_precompiled() = 2", ":(only_precompiled())" => ":(only_precompiled(); 1)")
+        write_file(root, "src/CompiledFixture.jl", replace(source, edit))
+        @test names_in(select_testsets(root, map, map.commit, "")) == ["failed", "repeated"]
+    end
+    write_file(root, "src/CompiledFixture.jl", replace(source, "nested_seed!() = (DEFAULTS[] += 1)" => "nested_seed!() = (DEFAULTS[] += 2)"))
+    @test names_in(select_testsets(root, map, map.commit, "")) == ["failed", "repeated", "setup"]
     write_file(root, "src/CompiledFixture.jl", replace(source, "left.rank < right.rank" => "left.rank <= right.rank"))
     order_edit = names_in(select_testsets(root, map, map.commit, ""))
     @test "sorted" in order_edit && !("plain" in order_edit)
@@ -411,6 +434,9 @@ end
     module Outer
     @testmodule Shared begin
         const READY = prepare()
+        module Seed
+        const SEEDED = prepare()
+        end
     end
     module Inner
     const LIMIT = 1
@@ -426,6 +452,8 @@ end
     # A runner can put the setup in a module of any name; a plain module stands where its file says.
     @test CompiledMap.stands_in(only(loaded[:READY]), ["Main", "Container", "Shared"])
     @test !CompiledMap.stands_in(only(loaded[:READY]), ["Main", "Container"])
+    @test CompiledMap.stands_in(only(loaded[:SEEDED]), ["Main", "Container", "Shared", "Seed"])
+    @test !CompiledMap.stands_in(only(loaded[:SEEDED]), ["Main", "Container", "Shared"])
     @test CompiledMap.stands_in(only(loaded[:LIMIT]), ["Outer", "Inner"])
     @test !CompiledMap.stands_in(only(loaded[:LIMIT]), ["Outer", "Other"])
 end

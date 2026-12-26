@@ -91,8 +91,8 @@ function load_items(items::AbstractVector{Fallout.Located})::Dict{Symbol, Vector
     return loaded
 end
 
-"""Whether `item` is code of a shared test setup: such an item has the name of the setup that it stands in."""
-in_setup(item::Fallout.Item)::Bool = !isempty(item.name) && item.name == last(split(item.scope, '.'))
+"""Whether `item` is code of a shared test setup or of a module in it: such an item has the name of the setup that it stands in."""
+in_setup(item::Fallout.Item)::Bool = !isempty(item.name) && item.name in split(item.scope, '.')
 
 """The package and its loaded extensions. Julia derives an extension's id from the id of its package."""
 function package_modules(package::Module)::Vector{Module}
@@ -206,13 +206,18 @@ function own_macros!(found::Base.IdSet{Any}, code::Code, home::Module, part::Exp
 end
 own_macros!(::Base.IdSet{Any}, ::Code, ::Module, @nospecialize(::Any))::Nothing = nothing
 
-"""The callable types that the shared setup `setup` names or invokes as it loads. It runs before each testset that names it."""
+"""
+The callable types that the shared setup `setup` and its inner modules name or invoke as they
+load. They run before each testset that names the setup.
+"""
 function setup_calls(code::Code, setup::Module)::Base.IdSet{Any}
-    found = Base.IdSet{Any}()
-    load_mentions!(found, code, setup, nameof(setup))
-    for located in code.items
-        if in_setup(located.item) && located.item.name == String(nameof(setup))
-            own_macros!(found, code, setup, Meta.parseall(located.item.text))
+    found, name = Base.IdSet{Any}(), nameof(setup)
+    for home in inner_modules([setup])
+        load_mentions!(found, code, (; owner = home, name))
+        for item in get(Vector{Fallout.Item}, code.loaded, name)
+            if in_setup(item) && item.name == String(name) && stands_in(item, String.(collect(fullname(home))))
+                own_macros!(found, code, home, Meta.parseall(item.text))
+            end
         end
     end
     return found
@@ -461,7 +466,7 @@ loads. A function or a type is not filled, so only its own assignment counts.
 """
 function load_identifiers(code::Code, owner::Module, name::Symbol)::Vector{Symbol}
     path = String[String(part) for part in fullname(owner)]
-    fixed = getglobal(owner, name) isa Union{Function, Type, Module}
+    fixed = isdefined(owner, name) && getglobal(owner, name) isa Union{Function, Type, Module}
     found = Set{String}()
     for item in get(Vector{Fallout.Item}, code.loaded, name)
         if stands_in(item, path) && !(fixed && !(String(name) in item.keys))
@@ -476,13 +481,13 @@ end
 
 Whether `item` can stand in the module of full name `path`. An item knows only the modules that
 its file opens, so those must end the path. A test runner puts a shared setup in a module of
-its own choice, so there only the setup's name must be on the path.
+its own choice, so there only the modules from the setup on count.
 """
 function stands_in(item::Fallout.Item, path::AbstractVector{<:AbstractString})::Bool
-    if in_setup(item)
-        return item.name in path
-    end
     opened = split(item.scope, '.'; keepempty = false)
+    if in_setup(item)
+        opened = opened[findfirst(==(item.name), opened):end]
+    end
     return length(opened) <= length(path) && opened == path[(end - length(opened) + 1):end]
 end
 
@@ -494,8 +499,9 @@ Other names that such code assigns lead on to their own code.
 The module that owns the assignment gives each name its meaning. So do the modules that the
 assignment names (`Rules.make()`).
 """
-function load_mentions!(found::Base.IdSet{Any}, code::Code, home::Module, name::Symbol)::Nothing
-    first_binding = (; owner = Base.binding_module(home, name), name)
+load_mentions!(found::Base.IdSet{Any}, code::Code, home::Module, name::Symbol)::Nothing =
+    load_mentions!(found, code, (; owner = Base.binding_module(home, name), name))
+function load_mentions!(found::Base.IdSet{Any}, code::Code, first_binding::@NamedTuple{owner::Module, name::Symbol})::Nothing
     seen, queue = Set([first_binding]), [first_binding]
     while !isempty(queue)
         binding = pop!(queue)
@@ -614,8 +620,8 @@ function CodeGraph(starts::AbstractVector{Start}, code::Code)::CodeGraph
     link!(graph, queue, graph.nodes[LOAD_NODE], load_calls(code), index)
     foreach(start -> node_number!(graph, queue, start.instance), starts)
     follow!(graph, queue, code, index)
-    called = [nameof(setup) => setup_calls(code, setup) for setup in code.setups]
-    for start in starts, (name, found) in called
+    loaded = [(; name = nameof(setup), found = setup_calls(code, setup)) for setup in code.setups]
+    for start in starts, (; name, found) in loaded
         if name in start.setups
             link!(graph, queue, graph.nodes[graph.numbers[start.instance]], found, index)
         end
