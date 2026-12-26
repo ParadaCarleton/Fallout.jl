@@ -508,7 +508,7 @@ end
     code = CompiledMap.Code(Fallout, Module[], Fallout.Located[], Fallout.StaticMap.placements_of(pwd(), Fallout.StaticMap.Definition[]), Base.get_world_counter())
     foreach(part -> CompiledMap.mention!(found, code, part), (QuoteNode(:git), QuoteNode(sin), Core.GotoIfNot(GlobalRef(Base, :cos), 1), Core.ReturnNode(GlobalRef(Core, :Int)), Core.ReturnNode(), GlobalRef(Core, :isa), GlobalRef(Fallout, :absent), 1))
     # A type stands for its constructors and for calls of its values.
-    @test found == Base.IdSet{Any}([typeof(Fallout.git), typeof(sin), typeof(cos), Int, Type{<:Int}])
+    @test found == Base.IdSet{Any}([typeof(Fallout.git), typeof(sin), typeof(cos), Int, CompiledMap.constructor_type(Int)])
 end
 
 @testset "code that runs as a module loads is read in its own module" begin
