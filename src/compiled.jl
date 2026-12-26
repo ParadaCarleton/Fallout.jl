@@ -429,7 +429,7 @@ end
     mentions(method, code)
 
 The callable types that the source of `method` names. `Package.name` lowers to a quoted name, so a
-quoted name counts when the package defines it. A name assigned as a module loads stands for the
+quoted name counts when the package, `Main` or a shared setup defines it. A name assigned as a module loads stands for the
 callables that its assignment names (`load_mentions!`).
 """
 function mentions(method::Method, code::Code)::Base.IdSet{Any}
@@ -527,7 +527,7 @@ function load_mentions!(found::Base.IdSet{Any}, code::Code, first_binding::@Name
 end
 function mention!(found::Base.IdSet{Any}, code::Code, part::QuoteNode)::Nothing
     if part.value isa Symbol
-        return mention!(found, code, GlobalRef(code.package, part.value))
+        return foreach(home -> mention!(found, code, GlobalRef(home, part.value)), Iterators.flatten(((code.package, Main), code.setups)))
     elseif part.value isa Expr
         return foreach(home -> called!(found, code, home, part.value, false), code.homes)
     end
@@ -755,6 +755,27 @@ end
 # ---------------------------------------------------------------------------------------
 
 """
+    script_files(snapshot)
+
+The Julia files of the snapshot that a module in `Main` got a method from: test files, and the
+helpers and scripts that they include. No macro of a test item marks such a helper.
+"""
+function script_files(snapshot::Fallout.Snapshot)::Vector{String}
+    root, tracker = realpath(snapshot.root), get(Base.loaded_modules, CODE_TRACKING, nothing)
+    loaded = Set{String}()
+    Base.visit(Core.methodtable) do method::Method
+        if Base.moduleroot(method.module) === Main
+            (; file) = method_place(tracker, method)
+            if isfile(file)
+                push!(loaded, Fallout.slashed(relpath(realpath(file), root)))
+            end
+        end
+        return nothing
+    end
+    return filter(in(loaded), Fallout.snapshot_source_files(snapshot, ["."]))
+end
+
+"""
     build(root, map_path, bodies; package, setups, milliseconds, world, tests, sources, runner, project, commit)
 
 Write the map of a suite that this process has run. `bodies` holds, for each testset by name, the
@@ -791,7 +812,9 @@ function build(
         error("no testset in ", tests, " is called ", join(sort!(collect(unknown)), ", "))
     end
     source_files = Fallout.snapshot_source_files(snapshot, sources)
-    files = unique(vcat(source_files, [entry.path for entry in located]))
+    test_files = unique(entry.path for entry in located)
+    scripts = setdiff(script_files(snapshot), source_files, test_files)
+    files = vcat(source_files, setdiff(test_files, source_files), scripts)
     parsed = Dict(path => Fallout.items_at(snapshot, path, true) for path in files)
     definitions = collect(
         StaticMap.Definition,
@@ -810,7 +833,7 @@ function build(
         end
         starts[name] = (; instance, setups = used[name])
     end
-    items = vcat(located, [Fallout.Located(path, item) for path in source_files for item in parsed[path]])
+    items = vcat(located, [Fallout.Located(path, item) for path in vcat(source_files, scripts) for item in parsed[path]])
     code = Code(package, setups, items, StaticMap.placements_of(root, definitions), world)
     graph = CodeGraph(collect(Start, values(starts)), code)
     walks = Dict(name => Threads.@spawn(reached(graph, start.instance)) for (name, start) in starts)

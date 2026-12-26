@@ -121,6 +121,8 @@ const COUNT = Ref(0)
 count_up!() = (COUNT[] += 1)
 __init__() = (count_up!(); nothing)
 end
+only_in_helper() = 1
+only_through_setup() = 1
 default_handler() = 8
 const HANDLERS = Dict{Symbol, Function}()
 HANDLERS[:default] = default_handler
@@ -154,6 +156,7 @@ const COMPILED_ITEMS = """
 @testsetup module Shared
 using CompiledFixture
 through_setup() = CompiledFixture.plain(3)
+hidden_in_setup() = CompiledFixture.only_through_setup()
 const READY = CompiledFixture.eager()
 CompiledFixture.@seed_fixture
 module Seed
@@ -185,6 +188,9 @@ end
 end
 @testitem "setup" setup = [Shared] begin
     Shared.through_setup()
+end
+@testitem "setup by name" setup = [Shared] begin
+    Base.invokelatest(Shared.hidden_in_setup)
 end
 @testitem "loaded" begin
     CompiledFixture.from_rules()
@@ -218,6 +224,9 @@ end
 end
 @testitem "repeated" begin
     CompiledFixture.nested(1)
+end
+@testitem "helper file" begin
+    Base.invokelatest(Main.run_case)
 end
 @testitem "sorted" begin
     CompiledFixture.sort_rows()
@@ -272,6 +281,7 @@ end
     write_file(root, "WorkloadFixture/src/WorkloadFixture.jl", "module WorkloadFixture\nmacro compile_workload(body)\n    return nothing\nend\nend\n")
     write_file(root, "src/CompiledFixture.jl", COMPILED_PACKAGE)
     write_file(root, "test/items.jl", COMPILED_ITEMS)
+    write_file(root, "test/helpers.jl", "run_case() = CompiledFixture.only_in_helper()\n")
     write_file(root, ".gitignore", "maps/\n")
     git_run(root, "add", "-A")
     git_run(root, "commit", "-q", "-m", "base")
@@ -279,6 +289,8 @@ end
     package = Base.require(Base.PkgId(Base.UUID("f0000000-0000-4000-8000-000000000003"), "CompiledFixture"))
     bodies = Base.invokelatest(item_bodies, joinpath(root, "test/items.jl"))
     popfirst!(LOAD_PATH)
+    Core.eval(Main, :(const CompiledFixture = $package))
+    Base.include(Main, joinpath(root, "test/helpers.jl"))
     delete!(bodies, "failed")
     options = (;
         package, setups = [Base.invokelatest(getglobal, Main, :Shared)], milliseconds = Dict("plain" => 5), tests = "test", sources = ["./src"], runner = "test/runtests.jl",
@@ -312,6 +324,9 @@ end
     @test isdisjoint(["seed_fixture!()", "nested_seed!()", "nested_ready()"], reach("plain"))
     @test issubset(["from_rules()", "make_rule()"], reach("loaded"))
     @test issubset(["from_table(x)", "stored(x)"], reach("table"))
+    @test "only_through_setup()" in reach("setup by name") && !("only_through_setup()" in reach("setup"))
+    # The helper file holds no test item, and its call leaves no edge.
+    @test "only_in_helper()" in reach("helper file") && !("only_in_helper()" in reach("table"))
     @test !("eager()" in reach("plain"))
     @test "make_deep()" in reach("nested module")
     @test "make_deep()" in reach("named module")
@@ -374,7 +389,7 @@ end
         @test names_in(select_testsets(root, map, map.commit, "")) == ["failed", "repeated"]
     end
     write_file(root, "src/CompiledFixture.jl", replace(source, "nested_seed!() = (DEFAULTS[] += 1)" => "nested_seed!() = (DEFAULTS[] += 2)"))
-    @test names_in(select_testsets(root, map, map.commit, "")) == ["failed", "repeated", "setup"]
+    @test names_in(select_testsets(root, map, map.commit, "")) == ["failed", "repeated", "setup", "setup by name"]
     write_file(root, "src/CompiledFixture.jl", replace(source, "left.rank < right.rank" => "left.rank <= right.rank"))
     order_edit = names_in(select_testsets(root, map, map.commit, ""))
     @test "sorted" in order_edit && !("plain" in order_edit)
