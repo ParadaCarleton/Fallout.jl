@@ -311,7 +311,7 @@ function place(placements::Placements, method::Method)::Int
 end
 
 """The `Definition` number of the function that holds `line` of a file; -1 when none does."""
-function place_at(places::FilePlaces, line::Int)::Int
+function place_at(places::FilePlaces, line::Integer)::Int
     index = searchsortedlast(places.firsts, line)
     if index == 0 || places.lasts[index] < line
         return -1

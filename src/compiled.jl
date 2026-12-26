@@ -119,19 +119,22 @@ end
     load_calls(code)
 
 The callable types that a package runs as it loads, before every testset: its `__init__`
-functions, and what its top-level statements call (`register_defaults!()`).
+functions, and what its top-level statements call (`register_defaults!()`). An assignment
+counts for the readers of its name (`load_mentions!`), so here only the calls whose results it
+discards count.
 """
 function load_calls(code::Code)::Base.IdSet{Any}
     found = Base.IdSet{Any}()
     statements = [
         (; located.item, parsed = Meta.parseall(located.item.text))
-            for located in code.items if located.item.kind == :other && !declaration(located.item)
+            for located in code.items if located.item.kind in (:binding, :other) && !declaration(located.item)
     ]
     for home in inner_modules(code)
         path = String.(collect(fullname(home)))
         for statement in statements
             if stands_in(statement.item, path)
-                called!(found, code, home, statement.parsed, false)
+                add! = statement.item.kind == :binding ? discarded! : called!
+                add!(found, code, home, statement.parsed, false)
             end
         end
         if isdefined(home, :__init__)
@@ -145,32 +148,60 @@ end
     called!(found, code, home, part, in_call)
 
 Add the callable types that `part` of a top-level statement of module `home` calls or hands to
-a call. A definition calls nothing yet. `in_call` tells whether `part` stands in a call.
+a call. A definition calls nothing yet. `in_call` tells whether `part` stands in a call. A macro
+stands for its expansion.
 """
 function called!(found::Base.IdSet{Any}, code::Code, home::Module, part::Expr, in_call::Bool)::Nothing
-    if defines(part) || (part.head == :macrocall && macro_symbol(first(part.args)) in LOAD_FREE_MACROS)
+    if defines(part) || (part.head in (:call, :macrocall) && last_name(first(part.args)) in LOAD_FREE)
         return nothing
     elseif part.head == :. && last(part.args) isa QuoteNode
         owner = named_module(home, first(part.args))
         return owner === nothing ? nothing : called!(found, code, owner, last(part.args).value, in_call)
     elseif part.head == :macrocall
-        return foreach(argument -> called!(found, code, home, argument, in_call), part.args[3:end])
-    elseif part.head == :call && first(part.args) == :typeof
-        return nothing
+        return foreach(argument -> called!(found, code, home, argument, in_call), expansion(home, part))
     end
     return foreach(argument -> called!(found, code, home, argument, in_call || part.head in (:call, :.)), part.args)
 end
 called!(found::Base.IdSet{Any}, code::Code, home::Module, part::Symbol, in_call::Bool)::Nothing =
     in_call ? mention!(found, code, GlobalRef(home, part)) : nothing
+called!(found::Base.IdSet{Any}, code::Code, ::Module, part::GlobalRef, in_call::Bool)::Nothing =
+    in_call ? mention!(found, code, part) : nothing
 called!(::Base.IdSet{Any}, ::Code, ::Module, @nospecialize(::Any), ::Bool)::Nothing = nothing
 
-"""Macros whose code leaves nothing behind for a test: docstrings and precompile workloads."""
-const LOAD_FREE_MACROS = (Symbol("@doc"), Symbol("@compile_workload"), Symbol("@setup_workload"))
+"""Add what `called!` adds for the statements in `part` whose results nothing keeps: `(register!(); 1)`."""
+function discarded!(found::Base.IdSet{Any}, code::Code, home::Module, part::Expr, in_call::Bool)::Nothing
+    if defines(part) || part.head == :->
+        return nothing
+    elseif part.head == :block
+        foreach(argument -> called!(found, code, home, argument, in_call), part.args[1:(end - 1)])
+    end
+    return foreach(argument -> discarded!(found, code, home, argument, in_call), part.args)
+end
+discarded!(::Base.IdSet{Any}, ::Code, ::Module, @nospecialize(::Any), ::Bool)::Nothing = nothing
 
-"""The name of an invoked macro, without its module."""
-macro_symbol(name::Symbol)::Symbol = name
-macro_symbol(name::GlobalRef)::Symbol = name.name
-macro_symbol(name::Expr)::Symbol = last(name.args).value
+"""
+    expansion(home, part)
+
+What the macro call `part` stands for in module `home`. When `home` lacks the macro, the
+statement belongs to another module of the file, and the arguments stand for themselves.
+"""
+function expansion(home::Module, part::Expr)::Vector{Any}
+    name = first(part.args)
+    owner = name isa Expr ? named_module(home, first(name.args)) : home
+    if owner === nothing || !(name isa GlobalRef || isdefined(owner, last_name(name)))
+        return part.args[3:end]
+    end
+    return Any[macroexpand(home, part; recursive = false)]
+end
+
+"""Calls and macros that run none of the code they name for a test: a type's name, compilation alone, and docstrings."""
+const LOAD_FREE = (:typeof, :precompile, Symbol("@doc"), Symbol("@compile_workload"), Symbol("@setup_workload"))
+
+"""The name that a call or a macro call invokes, without its module; `nothing` for a computed callee."""
+last_name(name::Symbol)::Symbol = name
+last_name(name::GlobalRef)::Symbol = name.name
+last_name(name::Expr)::Union{Nothing, Symbol} = name.head == :. && last(name.args) isa QuoteNode ? last_name(last(name.args).value) : nothing
+last_name(@nospecialize(::Any))::Nothing = nothing
 
 """The module that `part` (`Registry` or `Rules.Registry`) names in `home`, or `nothing`."""
 function named_module(home::Module, part::Symbol)::Union{Nothing, Module}

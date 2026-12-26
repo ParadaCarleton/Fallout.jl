@@ -46,6 +46,17 @@ const DEFAULTS = Ref(0)
 register_defaults!() = (DEFAULTS[] = 1)
 register_defaults!()
 only_named() = 1
+expanded_call!() = (DEFAULTS[] += 1)
+macro register_all()
+    return :(expanded_call!())
+end
+@register_all
+discarded_call!() = (DEFAULTS[] += 1)
+const READY = (discarded_call!(); true)
+only_compiled(x::Int) = x
+Base.precompile(only_compiled, (Int,))
+"A documented function."
+documented() = 1
 static_call!() = (DEFAULTS[] += 1)
 @static if true
     static_call!()
@@ -216,7 +227,7 @@ end
     map = read_map(joinpath(root, "maps", "map.toml"))
     reach(name::AbstractString)::Set{String} = get(map.testsets[name].functions, "src/CompiledFixture.jl", Set{String}())
     # Every testset runs after what the package and its inner modules run as they load.
-    first_run = Set(["__init__()", "initialize!()", "count_up!()", "register_defaults!()", "static_call!()", "register!()"])
+    first_run = Set(["__init__()", "initialize!()", "count_up!()", "register_defaults!()", "static_call!()", "register!()", "expanded_call!()", "discarded_call!()"])
     @test all(issubset(first_run, reach(name)) for (name, coverage) in map.testsets if coverage.status == "ok")
     @test setdiff(reach("plain"), first_run) == Set(["plain(x)", "nested(x)"])
     @test map.testsets["plain"].ms == 5
@@ -237,8 +248,8 @@ end
     @test !("default_handler()" in reach("table"))
     @test "helper()" in reach("replaced")
     @test any(startswith("Base.isless("), reach("sorted"))
-    # A definition inside `@static` calls nothing as the package loads.
-    @test !("only_named()" in reach("plain"))
+    # A definition, a precompile statement and a docstring call nothing as the package loads.
+    @test isdisjoint(["only_named()", "only_compiled(x::Int)", "documented()"], reach("plain"))
     @test "choose_handler()" in reach("chosen")
     # Both modules have a `prepare` and a `DEFAULT`; only one calls the first to make the second.
     @test !("prepare()" in reach("left"))
