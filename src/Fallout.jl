@@ -221,7 +221,8 @@ function setup_items(node::JS.SyntaxNode, scope::AbstractString)::Vector{Item}
     module_words = JS.kind(first(arguments)) == K"module" ? ("module ", " end") : ("", "")
     text = string("@", called_macro(node), " ", first(module_words), name, last(module_words))
     declaration = Item(:binding, name, [name], line, line, 0, -1, Set{String}(), String[], "", scope, text)
-    inner = collect(Item, Iterators.flatten((node_items(part, 0:-1, scope) for part in JS.children(last(parts)))))
+    within_setup = join(filter(!isempty, [scope, name]), '.')
+    inner = collect(Item, Iterators.flatten((node_items(part, 0:-1, within_setup) for part in JS.children(last(parts)))))
     return vcat(declaration, [item.kind == :function ? item : also_defining(item, name) for item in inner])
 end
 
@@ -241,6 +242,12 @@ function testset_nodes(node::JS.SyntaxNode)::Vector{JS.SyntaxNode}
         return collect(JS.SyntaxNode, Iterators.flatten((testset_nodes(part) for part in parts)))
     end
     return JS.SyntaxNode[]
+end
+
+"Whether `node` is a block (`begin … end`, or statements on one line) that holds testsets or shared test setups."
+function groups_tests(node::JS.SyntaxNode)::Bool
+    return JS.kind(node) in (K"block", K"toplevel") && !JS.is_leaf(node) &&
+        any(part -> !isempty(testset_nodes(part)) || setup_call(part) || groups_tests(part), JS.children(node))
 end
 
 "A testset's literal name; empty when it is interpolated."
@@ -341,6 +348,9 @@ function node_items(
     if setup_call(node)
         return setup_items(node, scope)
     end
+    if groups_tests(node)
+        return collect(Item, Iterators.flatten((node_items(part, 0:-1, scope) for part in JS.children(node))))
+    end
     if kind == K"macrocall"
         return [build_item(node, describe_core(unwrap_macro(node)), doc, scope)]
     end
@@ -354,24 +364,30 @@ The syntax tree of a file; a file that does not parse is an error naming `label`
 carrying the parser's message.
 """
 function parse_source(text::AbstractString, label::AbstractString)::JS.SyntaxNode
+    tree = parsed(text, label)
+    if tree isa JS.ParseError
+        error("cannot parse ", label, ":\n", sprint(showerror, tree))
+    end
+    return tree
+end
+
+"The syntax tree of a file, or the parser's error."
+function parsed(text::AbstractString, label::AbstractString)::Union{JS.SyntaxNode, JS.ParseError}
     stream = JS.ParseStream(text)
     JS.parse!(stream; rule = :all)
     if JS.any_error(stream)
-        error(
-            "cannot parse ",
-            label,
-            ":\n",
-            sprint(showerror, JS.ParseError(stream; filename = label)),
-        )
+        return JS.ParseError(stream; filename = label)
     end
     return JS.build_tree(JS.SyntaxNode, stream; filename = label)
 end
 
 "The top-level items of a file (modules are entered; their own line is not an item)."
 function source_items(text::AbstractString, label::AbstractString)::Vector{Item}
-    parts = JS.children(parse_source(text, label))
-    return collect(Item, Iterators.flatten((node_items(part, 0:-1, "") for part in parts)))
+    return tree_items(parse_source(text, label))
 end
+
+"The top-level items of a file's syntax tree."
+tree_items(tree::JS.SyntaxNode)::Vector{Item} = collect(Item, Iterators.flatten((node_items(part, 0:-1, "") for part in JS.children(tree))))
 
 # ---------------------------------------------------------------------------------------
 # Git
@@ -1147,6 +1163,19 @@ function widened_names(delta::Delta)::Vector{String}
     ]
 end
 
+"The modules of the functions whose signatures a delta changes: a signature is evaluated as its module loads."
+function signature_modules(delta::Delta)::Vector{String}
+    names = widened_names(delta)
+    return unique(
+        [
+            String(part)
+                for item in vcat(delta.old_hit, delta.new_hit)
+                if item.kind == :function && item.name in names
+                for part in eachsplit(item.scope, '.'; keepempty = false)
+        ]
+    )
+end
+
 "The names a non-function item is known by; an item that defines none is known by what it mentions."
 function binding_keys(item::Item)::Vector{String}
     if item.kind == :include
@@ -1387,7 +1416,7 @@ function select_testsets(
     if !isempty(set.full)
         return full_selection(set, set.full)
     end
-    context = selection_context(map, set.old_snapshot, set.new_snapshot, set.new_tests)
+    context = selection_context(map, set.old_snapshot, set.new_snapshot, set.new_tests; any_jl = any(endswith(change.path, ".jl") for change in set.changes))
     return select_change_set(context, set)
 end
 
@@ -1486,17 +1515,19 @@ function full_selection(set::ChangeSet, full::AbstractVector{<:AbstractString}):
 end
 
 """
-    selection_context(map, old_snapshot, new_snapshot, new_tests)
+    selection_context(map, old_snapshot, new_snapshot, new_tests; any_jl)
 
 The context of a selection from `old_snapshot` to `new_snapshot`, whose test items are
 `new_tests`: the source items of the old tree, and each suite's files in the new one.
+`any_jl` tells whether a `.jl` file changes: only then does static analysis matter.
 `select_testsets` and `EditSelector` both build theirs here.
 """
 function selection_context(
         map::CoverageMap,
         old_snapshot::Snapshot,
         new_snapshot::Snapshot,
-        new_tests::AbstractVector{Located},
+        new_tests::AbstractVector{Located};
+        any_jl::Bool,
     )::SelectionContext
     old_sources = collect(
         Located, Iterators.flatten(
@@ -1511,31 +1542,31 @@ function selection_context(
     if map.layout.kind == :suites
         suites = suite_files(new_snapshot, map.layout.suites, map.layout.suite_pattern)
     end
-    return SelectionContext(map, old_sources, new_tests, suites, runnable, analysis_files(new_snapshot, new_tests))
+    analysing = String[]
+    if any_jl
+        analysing = analysis_files(new_snapshot, map.sources)
+    end
+    return SelectionContext(map, old_sources, new_tests, suites, runnable, analysing)
 end
 
 """
-    analysis_files(snapshot, tests)
+    analysis_files(snapshot, sources)
 
-The `.jl` files that analyse code and hold none of the test items `tests`. A test that includes
-one is static analysis. Listing a folder or finding a package's own is not, in a script.
+The `.jl` files outside the directories `sources` that analyse code, and those that name one of
+them. A test that names one is static analysis.
 """
-function analysis_files(snapshot::Snapshot, tests::AbstractVector{Located})::Vector{String}
-    markers = setdiff(STATIC_MARKERS, ("pkgdir", "pathof", "readdir", "walkdir"))
-    tested = Set(located.path for located in tests)
-    lists_names(item) = occursin(LISTED_NAMES, item.text)
-    return [
-        path for path in files_holding(snapshot, vcat(collect(markers), "names("))
-            if !(path in tested) && parses(read_file(snapshot, path)) &&
-            any(item -> !isdisjoint(item.mentions, markers) || lists_names(item), items_at(snapshot, path, true))
-    ]
-end
-
-"Whether `text` parses as Julia."
-function parses(text::AbstractString)::Bool
-    stream = JS.ParseStream(text)
-    JS.parse!(stream; rule = :all)
-    return !JS.any_error(stream)
+function analysis_files(snapshot::Snapshot, sources::AbstractVector{<:AbstractString})::Vector{String}
+    analysing = String[]
+    for path in files_holding(snapshot, vcat(collect(STATIC_MARKERS), "names("))
+        if any(within(path, dir) for dir in sources)
+            continue
+        end
+        tree = parsed(read_file(snapshot, path), path)
+        if tree isa JS.SyntaxNode && any(static_item, tree_items(tree))
+            push!(analysing, path)
+        end
+    end
+    return sort!(collect(keys(naming_files(snapshot, sources, analysing))))
 end
 
 """
@@ -1592,7 +1623,9 @@ function SelectionContext(
             for located in new_tests
             if located.item.kind in (:function, :binding, :other)
     ]
-    static_names = static_closure(Set{String}(), test_binders)
+    # A helper that runs a script which analyses code does so itself.
+    runs_analysis = [name for binder in test_binders if any(file -> names_file(binder.item.text, file), analysis_files) for name in binder.item.keys]
+    static_names = static_closure(Set{String}(runs_analysis), test_binders)
     return SelectionContext(
         map, collect(Located, old_sources), collect(Located, new_tests),
         Dict{String, Set{String}}(suite_files), Set{String}(runnable), test_binders, static_names, String[analysis_files...],
@@ -1887,7 +1920,7 @@ function select_deltas(
         )
     end
     helper_seeds = Set(
-        collect(String, Iterators.flatten(([name for name in delta_names(delta)] for delta in test_deltas)))
+        collect(String, Iterators.flatten((vcat(delta_names(delta), signature_modules(delta)) for delta in test_deltas)))
     )
     helper_functions = collect(
         String, Iterators.flatten(
@@ -2101,7 +2134,7 @@ function EditSelector(
         error("the map's commit ", coverage.commit, " is not in the repository: refresh or rebuild the map")
     end
     set = change_set(root, coverage, coverage.commit, "")
-    context = selection_context(coverage, set.old_snapshot, set.new_snapshot, set.new_tests)
+    context = selection_context(coverage, set.old_snapshot, set.new_snapshot, set.new_tests; any_jl = true)
     present = Set(snapshot_source_files(set.old_snapshot, coverage.sources))
     texts = Dict{String, String}()
     items = Dict{String, Vector{Item}}()

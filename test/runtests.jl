@@ -767,6 +767,7 @@ end
     @test selected_names(root, "test/a_tests.jl", "P.f(1) == 2", "P.f(1) == 2 # note") == String[]
     @test selected_names(root, "test/setups.jl", "value() = 1", "value() = 2") == ["shared"]
     @test selected_names(root, "test/setups.jl", "other() = 1", "other() = 2") == String[]
+    @test selected_names(root, "test/setups.jl", "other() = 1", "other(x::Absent) = 1") == ["shared"]
     @test selected_names(root, "test/setups.jl", "using Test", "import Test") == ["shared"]
     @test selected_names(root, "test/setups.jl", "READY = true", "READY = false") == ["shared"]
     @test selected_names(root, "test/setups.jl", "module Shared", "module Renamed") == ["shared"]
@@ -843,14 +844,6 @@ end
     origins = Fallout.naming_files(Fallout.Snapshot(root, ""), sources, ["data/rows.csv", "data/unread.csv"])
     @test origins["scripts/outer.jl"] == Set(["data/rows.csv", "data/unread.csv"])
     git_run(root, "checkout", "-q", "scripts")
-    # A test that includes a script which lists the package's names is static analysis.
-    write_file(root, "scripts/inner.jl", "names(P; all = true)\n")
-    git_run(root, "add", "-A")
-    @test Fallout.analysis_files(Fallout.Snapshot(root, ""), Fallout.Located[]) == ["scripts/inner.jl"]
-    write_file(root, "scripts/outer.jl", "names(P; all = true)\n")
-    names_map = read_map(joinpath(root, "map.toml"))
-    @test issubset(["package script", "script"], names_in(select_testsets(root, names_map, names_map.commit, "")))
-    git_run(root, "reset", "-q", "--hard")
     git_run(root, "config", "grep.patternType", "absent")
     @test_throws "git grep failed" Fallout.naming_files(Fallout.Snapshot(root, ""), sources, ["data/rows.csv"])
     git_run(root, "config", "--unset", "grep.patternType")
@@ -860,6 +853,25 @@ end
     write_file(root, "scripts/inner.jl", "inner() = 2\n")
     git_run(root, "commit", "-q", "-am", "inner")
     @test names_in(select_testsets(root, before, before.commit, "HEAD")) == ["package script", "script"]
+end
+
+@testset "a test that runs a script which analyses code is static analysis" begin
+    for analysis in ("names(P; all = true)", "readdir(joinpath(pkgdir(P), \"src\"))")
+        root = mktempdir()
+        test_item_fixture(root)
+        write_file(root, "scripts/inner.jl", analysis * "\n")
+        write_file(root, "test/helper_tests.jl", "@testsetup module Runs\nrun_script() = include(\"../scripts/outer.jl\")\nend\n@testitem \"helper\" setup = [Runs] begin\n    Runs.run_script()\nend\n")
+        git_run(root, "add", "-A")
+        git_run(root, "commit", "-q", "-m", "analysis")
+        commit = strip(git_run(root, "rev-parse", "HEAD"))
+        entry = "[testsets.helper]\nstatus = \"ok\"\nms = 1\nfunctions = { \"src/P.jl\" = \"\" }\n"
+        write_file(root, "map.toml", replace(read(joinpath(root, "map.toml"), String), r"commit = \"\w+\"" => "commit = \"$commit\"") * entry)
+        @test Fallout.analysis_files(Fallout.Snapshot(root, ""), ["src"]) == ["scripts/inner.jl", "scripts/outer.jl", "test/helper_tests.jl", "test/sub/b_tests.jl"]
+        selection = selected_after(root, "src/P.jl", "labels() = LABELS", "labels() = LABELS\nconst HIDDEN = 1")
+        @test names_in(selection) == ["helper", "package script", "script"]
+        @test all(==(Fallout.STATIC_ANALYSIS_REASON), last.(selection.reasons))
+        @test selected_names(root, "data/unread.csv", "1", "2") == String[]
+    end
 end
 
 @testset "a file's name in code is matched with its folder" begin
@@ -887,7 +899,8 @@ end
 const ITEM_RUNNER = """
 using Test, P
 const PATTERN = Regex(only(ARGS))
-for file in ("a_tests.jl", "sub/b_tests.jl"), item in Meta.parseall(read(joinpath(@__DIR__, file), String)).args
+items(part) = Meta.isexpr(part, (:toplevel, :block)) ? reduce(vcat, map(items, part.args); init = []) : [part]
+for file in ("a_tests.jl", "sub/b_tests.jl"), item in items(Meta.parseall(read(joinpath(@__DIR__, file), String)))
     Meta.isexpr(item, :macrocall) && occursin(PATTERN, item.args[3]) || continue
     println("ran ", item.args[3])
     Core.eval(Main, last(item.args))
@@ -900,7 +913,7 @@ end
     write_file(root, "Project.toml", "name = \"P\"\nuuid = \"f0000000-0000-4000-8000-000000000002\"\n")
     write_file(root, "src/P.jl", PACKAGE)
     write_file(root, "test/runtests.jl", ITEM_RUNNER)
-    write_file(root, "test/a_tests.jl", "@testitem \"f\" begin\n    @test P.f(1) == 2\nend\n")
+    write_file(root, "test/a_tests.jl", "begin\n@testitem \"f\" begin\n    @test P.f(1) == 2\nend\nend\n")
     write_file(root, "test/sub/b_tests.jl", "@testitem \"f and \\\\Export\" begin\n    @test P.g(P.f(1)) == 4\nend\n")
     git_run(root, "add", "-A")
     git_run(root, "commit", "-q", "-m", "base")
