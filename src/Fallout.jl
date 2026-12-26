@@ -194,11 +194,30 @@ function unwrap_macro(node::JS.SyntaxNode)::JS.SyntaxNode
     return node
 end
 
-"The `@testset` calls reachable from `node` through macro calls (`@changeprecision X @testset ...`)."
+"The macros whose calls are testsets: Test's, and the test items of TestItems."
+const TESTSET_MACROS = ("testset", "testitem")
+
+"The macros that define code test items share: `@testsetup module NAME`, `@testmodule NAME` and `@testsnippet NAME`."
+const SETUP_MACROS = ("testsetup", "testmodule", "testsnippet")
+
+"The name of the macro that `node` calls, without its `@`."
+called_macro(node::JS.SyntaxNode)::String = String(lstrip(JS.sourcetext(first(JS.children(node))), '@'))
+
+"The name of the shared test setup that `node` defines; empty when it defines none."
+function setup_name(node::JS.SyntaxNode)::String
+    if called_macro(node) in SETUP_MACROS
+        arguments = JS.children(node)[2:end]
+        holder = JS.kind(first(arguments)) == K"module" ? JS.children(first(arguments)) : arguments
+        return String(JS.sourcetext(first(part for part in holder if JS.kind(part) == K"Identifier")))
+    end
+    return ""
+end
+
+"The `@testset` and `@testitem` calls reachable from `node` through macro calls (`@changeprecision X @testset ...`)."
 function testset_nodes(node::JS.SyntaxNode)::Vector{JS.SyntaxNode}
     if JS.kind(node) == K"macrocall"
         parts = JS.children(node)
-        if lstrip(String(JS.sourcetext(first(parts))), '@') == "testset"
+        if called_macro(node) in TESTSET_MACROS
             return [node]
         end
         return collect(JS.SyntaxNode, Iterators.flatten((testset_nodes(part) for part in parts)))
@@ -302,6 +321,10 @@ function node_items(
         return [build_item(node, (:testset, name, [name], ""), doc, scope)]
     end
     if kind == K"macrocall"
+        setup = setup_name(node)
+        if !isempty(setup)
+            return [build_item(node, (:binding, setup, [setup], ""), doc, scope)]
+        end
         return [build_item(node, describe_core(unwrap_macro(node)), doc, scope)]
     end
     return [build_item(node, describe_core(node), doc, scope)]
@@ -515,7 +538,8 @@ relpath_slash(path::AbstractString, dir::AbstractString)::String = String(
     test_items(snapshot, tests, suites, suite_pattern)
 
 The test items the map knows: the suites under `suites` when it is set, else the items of the
-entry file `tests` and the files it includes.
+entry file `tests` and the files it includes. When `tests` is a directory, a suite of
+`@testitem`s, they are the items of every `.jl` file in it.
 """
 function test_items(
         snapshot::Snapshot,
@@ -523,10 +547,16 @@ function test_items(
         suites::AbstractString,
         suite_pattern::AbstractString,
     )::Vector{Located}
-    if isempty(suites)
+    if !isempty(suites)
+        return suite_items(snapshot, suites, suite_pattern)
+    end
+    if endswith(tests, ".jl")
         return located_items(snapshot, tests)
     end
-    return suite_items(snapshot, suites, suite_pattern)
+    return Located[
+        Located(path, item) for path in snapshot_source_files(snapshot, [tests])
+            for item in source_items(read_file(snapshot, path), label(snapshot, path))
+    ]
 end
 
 struct Hunk
@@ -1256,14 +1286,16 @@ end
 Select the map's testsets affected by the change from revision `base` to `target` (the
 working tree when `target` is empty). Rules, in the order they appear in the reasons:
 
-  * full suite: a `Project.toml` or `Manifest.toml` changed, or with `suites` the runner
+  * full suite: a `Project.toml` or `Manifest.toml` changed, an `__init__`, or with `suites` the runner
   * runs changed code: the testset executed a line of a function whose body changed
   * dispatch: a function's signatures were added, removed or edited, so any testset that ran
     any method of that name may now dispatch differently
   * mentions changed definition: a struct, type, const, global, macro or other non-function
     item changed, and the testset executed a function that mentions its name (or a name
     defined by something that mentions it), or its own code mentions it
-  * edited testset, new testset, changed test helper, changed fixture file
+  * edited testset, new testset, changed test helper
+  * names a changed file outside the sources (a fixture, a data file, a script): the testset, a
+    helper it mentions, a script it names, or a function it executed holds the file's name
   * static analysis: the testset reads or analyses code and any `.jl` file changed
 """
 function select_testsets(
@@ -1283,7 +1315,8 @@ end
 """
 The change from one tree to another as a selection reads it: the changed files, each with its
 class and (unless the change runs the full suite) its delta, both snapshots, the new tree's
-test items, and the reasons the change runs the full suite.
+test items, the names of the changed files outside the sources and of the scripts that name
+them (`naming_files`), and the reasons the change runs the full suite.
 """
 struct ChangeSet
     changes::Vector{FileChange}
@@ -1292,7 +1325,28 @@ struct ChangeSet
     old_snapshot::Snapshot
     new_snapshot::Snapshot
     new_tests::Vector{Located}
+    files::Vector{String}
     full::Vector{String}
+end
+
+"The directory that holds the tests: `suites` when it is set, else `tests` itself, or its folder when it is a file."
+function tests_directory(tests::AbstractString, suites::AbstractString)::String
+    if !isempty(suites)
+        return suites
+    end
+    return endswith(tests, ".jl") ? dirname(tests) : tests
+end
+
+"Why the source deltas of a change run the full suite: `__init__` runs when the package loads, before every testset."
+function load_reasons(deltas::AbstractVector{Delta})::Vector{String}
+    return unique(
+        [
+            string(delta.path, " changed `__init__`: it runs before every testset")
+                for delta in deltas
+                for item in vcat(delta.old_hit, delta.new_hit)
+                if item.kind == :function && item.name == "__init__"
+        ]
+    )
 end
 
 "The change set from revision `base` to `target` (the working tree when empty) under `map`."
@@ -1313,7 +1367,7 @@ function change_set(
             [located.path for located in vcat(old_tests, new_tests)],
         )
     )
-    test_dir = isempty(map.suites) ? dirname(map.tests) : map.suites
+    test_dir = tests_directory(map.tests, map.suites)
     classes = [
         path_class(change.path, test_paths, test_dir, map.sources)
             for change in changes
@@ -1331,10 +1385,19 @@ function change_set(
         )
     end
     deltas = Union{Nothing, Delta}[
-        isempty(full) && class in (:source, :test) ? file_delta(old_snapshot, new_snapshot, change) : nothing
+        isempty(full) && class in (:source, :test, :other) ? file_delta(old_snapshot, new_snapshot, change) : nothing
             for (change, class) in zip(changes, classes)
     ]
-    return ChangeSet(changes, classes, deltas, old_snapshot, new_snapshot, new_tests, full)
+    append!(full, load_reasons(Delta[delta for (delta, class) in zip(deltas, classes) if class == :source && delta !== nothing]))
+    files = String[]
+    if isempty(full)
+        direct = [
+            basename(change.path) for (change, class, delta) in zip(changes, classes, deltas)
+                if class != :source && (delta === nothing || touched(delta))
+        ]
+        files = naming_files(new_snapshot, map.sources, direct)
+    end
+    return ChangeSet(changes, classes, deltas, old_snapshot, new_snapshot, new_tests, files, full)
 end
 
 "The selection of a change set that runs the full suite: every runnable testset, for each reason."
@@ -1436,6 +1499,36 @@ function SelectionContext(
     )
 end
 
+"Whether a change to a `.jl` file touches its code."
+touched(delta::Delta)::Bool = !isempty(delta.old_hit) || !isempty(delta.new_hit)
+
+"""
+    naming_files(snapshot, sources, files)
+
+The file names `files`, and the name of each `.jl` file of `snapshot` outside the directories
+`sources` that names one of them, transitively: a script that includes a changed file, or
+reads it, changes with it.
+"""
+function naming_files(
+        snapshot::Snapshot,
+        sources::AbstractVector{<:AbstractString},
+        files::AbstractVector{<:AbstractString},
+    )::Vector{String}
+    outside = [string(":(exclude)", dir) for dir in sources]
+    known = String[files...]
+    fresh = known
+    while !isempty(fresh)
+        patterns = collect(String, Iterators.flatten((("-e", file) for file in fresh)))
+        place = isempty(snapshot.revision) ? ["--untracked"] : String[]
+        revision = isempty(snapshot.revision) ? String[] : [snapshot.revision]
+        # `git grep` exits with 1 when nothing matches.
+        found = read(ignorestatus(`git -C $(snapshot.root) -c core.quotepath=off --no-pager grep $place -l -F $patterns $revision -- "*.jl" $outside`), String)
+        fresh = setdiff(unique(basename(line) for line in eachsplit(found, '\n'; keepempty = false)), known)
+        append!(known, fresh)
+    end
+    return known
+end
+
 """
 The selection of a change set that does not run the full suite. With `edit`, the change to its
 source file is replaced by `edit` (left out when `edited` is false: the file is as in the old
@@ -1457,22 +1550,21 @@ function select_change_set(
     end
     test_deltas = Delta[set.deltas[index] for index in kept if set.classes[index] == :test]
     any_jl = any(endswith(set.changes[index].path, ".jl") for index in kept) || (edit !== nothing && edited)
-    fixtures = [basename(set.changes[index].path) for index in kept if set.classes[index] == :fixture]
-    return select_deltas(context, source_deltas, test_deltas, fixtures, any_jl)
+    return select_deltas(context, source_deltas, test_deltas, set.files, any_jl)
 end
 
 """
-    select_deltas(context, source_deltas, test_deltas, fixtures, any_jl)
+    select_deltas(context, source_deltas, test_deltas, files, any_jl)
 
 The selection for a change that is not a full-suite one, given its source and test deltas, the
-names of the fixture files it changes, and whether it changes any `.jl` file. The rules are
+names of the other files it changes (`naming_files`), and whether it changes any `.jl` file. The rules are
 those of `select_testsets`.
 """
 function select_deltas(
         context::SelectionContext,
         source_deltas::AbstractVector{Delta},
         test_deltas::AbstractVector{Delta},
-        fixtures::AbstractVector{<:AbstractString},
+        files::AbstractVector{<:AbstractString},
         any_jl::Bool,
     )::Selection
     map = context.map
@@ -1570,7 +1662,21 @@ function select_deltas(
             for located in old_sources
             if located.item.kind in (:binding, :other)
     ]
-    source_names = name_closure(source_seeds, source_binders)
+    named_in_binding = [
+        key
+            for binder in source_binders
+            if any(occursin(file, binder.item.text) for file in files)
+            for key in binding_keys(binder.item)
+    ]
+    source_names = name_closure(union(source_seeds, named_in_binding), source_binders)
+    file_reasons = Pair{String, String}[
+        reason
+            for located in old_sources
+            if located.item.kind == :function
+            for file in files
+            if occursin(file, located.item.text)
+            for reason in by_coverage(map, located.path, located.item, string("runs `", located.item.name, "`, which names changed file `", file, "`"))
+    ]
     mention_reasons = collect(
         Pair{String, String}, Iterators.flatten(
             (
@@ -1632,7 +1738,7 @@ function select_deltas(
                 (
                     binding_keys(binder.item)
                         for binder in test_binders
-                        if any(occursin(file, binder.item.text) for file in fixtures)
+                        if any(occursin(file, binder.item.text) for file in files)
                 )
             )
         )
@@ -1673,9 +1779,9 @@ function select_deltas(
             for name in unreached
     ]
     fixture_reasons = [
-        located.item.name => "reads changed fixture `" * file * "`"
+        located.item.name => "names changed file `" * file * "`"
             for located in new_testsets
-            for file in fixtures
+            for file in files
             if occursin(file, located.item.text)
     ]
     new_reasons = [
@@ -1699,6 +1805,7 @@ function select_deltas(
         edited,
         use_reasons,
         fixture_reasons,
+        file_reasons,
         new_reasons,
         static_reasons,
         weak_reasons,
@@ -1857,6 +1964,13 @@ function select_edit(
     original = selector.texts[path]
     # The hunks come from git, as `select`'s do, then pass through the same item delta.
     delta = items_delta(path, selector.items[path], new_items, text_hunks(selector.root, original, text))
+    full = load_reasons([delta])
+    if !isempty(full)
+        change = selector.change
+        return full_selection(
+            ChangeSet(change.changes, change.classes, change.deltas, change.old_snapshot, change.new_snapshot, change.new_tests, change.files, full)
+        )
+    end
     edited = !(path in selector.present) || text != original
     return select_change_set(selector.context, selector.change, delta, edited)
 end
@@ -2155,7 +2269,7 @@ function build_map(
         names::Union{Nothing, AbstractVector{<:AbstractString}} = nothing,
         carried::AbstractDict{String, TestsetCoverage} = Dict{String, TestsetCoverage}(),
     )::Nothing
-    tests_dir = isempty(suites) ? dirname(tests) : suites
+    tests_dir = tests_directory(tests, suites)
     uncommitted = [
         change.path
             for change in file_changes(root, commit, "")
@@ -2412,7 +2526,7 @@ function code_changed(root::AbstractString, base::AbstractString, meta::Abstract
     sources = String[meta["sources"]...]
     project = String(get(meta, "project", "."))
     suites = String(get(meta, "suites", ""))
-    tests_dir = isempty(suites) ? dirname(String(meta["tests"])) : suites
+    tests_dir = tests_directory(String(meta["tests"]), suites)
     return any(
         endswith(change.path, ".jl") || dependency_file(change.path, sources, project) ||
             startswith(change.path, tests_dir * "/")

@@ -651,6 +651,126 @@ end
     @test runner_arguments(false, ["x"]) == [retest_pattern(["x"])]
 end
 
+"""
+A repository whose suite is a directory of `@testitem`s, with a source that reads a data file
+and a script that a test item includes.
+"""
+function test_item_fixture(root::AbstractString)::Nothing
+    git_run(root, "init", "-q")
+    write_file(root, "Project.toml", "name = \"P\"\n")
+    write_file(root, "src/P.jl", "module P\nf(x) = x + 1\nrows() = readlines(\"data/rows.csv\")\nconst LABELS = read(\"data/labels.csv\", String)\nlabels() = LABELS\n__init__() = nothing\nend\n")
+    write_file(root, "data/rows.csv", "1\n")
+    write_file(root, "data/labels.csv", "a\n")
+    write_file(root, "data/unread.csv", "1\n")
+    write_file(root, "scripts/inner.jl", "inner() = 1\n")
+    write_file(root, "scripts/outer.jl", "include(\"inner.jl\")\n")
+    write_file(root, "test/setups.jl", "@testsetup module Shared\nvalue() = 1\nend\n@testmodule Lent begin\nlent() = 1\nend\n@testsnippet Snippet begin\nsnippet = 1\nend\n")
+    write_file(
+        root,
+        "test/a_tests.jl",
+        """
+        @testitem "f" tags = [:fast] begin
+            @test P.f(1) == 2
+        end
+        @testitem "shared" setup = [Shared] begin
+            @test Shared.value() == 1
+        end
+        @testitem "lent" setup = [Lent] begin
+            @test Lent.lent() == 1
+        end
+        """,
+    )
+    write_file(
+        root,
+        "test/sub/b_tests.jl",
+        """
+        @testitem "snippet" setup = [Snippet] begin
+            @test snippet == 1
+        end
+        @testitem "rows" begin
+            @test P.rows() == ["1"]
+        end
+        @testitem "labels" begin
+            @test P.labels() == "a\\n"
+        end
+        @testitem "script" begin
+            include("../../scripts/outer.jl")
+        end
+        """,
+    )
+    git_run(root, "add", "-A")
+    git_run(root, "commit", "-q", "-m", "base")
+    commit = strip(git_run(root, "rev-parse", "HEAD"))
+    reached = ["f" => "1", "rows" => "2", "labels" => "3", "shared" => "", "lent" => "", "snippet" => "", "script" => ""]
+    entries = [
+        "[testsets.\"$name\"]\nstatus = \"ok\"\nms = 1\nfunctions = { \"src/P.jl\" = \"$positions\" }\n"
+            for (name, positions) in reached
+    ]
+    write_file(
+        root,
+        "map.toml",
+        """
+        [meta]
+        commit = "$commit"
+        tests = "test"
+        runner = "test/runtests.jl"
+        sources = ["src"]
+        [definitions]
+        "src/P.jl" = ["f(x)", "rows()", "labels()", "__init__()"]
+        """ * join(entries),
+    )
+    write_file(root, ".gitignore", "map.toml\n.gitignore\n")
+    return nothing
+end
+
+@testset "test items of a directory are testsets, their setups are helpers" begin
+    root = mktempdir()
+    test_item_fixture(root)
+    every = ["f", "labels", "lent", "rows", "script", "shared", "snippet"]
+    selected(path, old, new) = names_in(selected_after(root, path, old, new))
+
+    @test selected("src/P.jl", "x + 1", "x + 2") == ["f"]
+    @test selected("test/a_tests.jl", "P.f(1) == 2", "P.f(2) == 3") == ["f"]
+    @test selected("test/a_tests.jl", "P.f(1) == 2", "P.f(1) == 2 # note") == String[]
+    @test selected("test/setups.jl", "value() = 1", "value() = 2") == ["shared"]
+    @test selected("test/setups.jl", "lent() = 1", "lent() = 2") == ["lent"]
+    @test selected("test/setups.jl", "snippet = 1", "snippet = 2") == ["snippet"]
+
+    write_file(root, "test/new_tests.jl", "@testitem \"new\" begin\nend\n")
+    map = read_map(joinpath(root, "map.toml"))
+    @test names_in(select_testsets(root, map, map.commit, "")) == ["new"]
+    rm(joinpath(root, "test/new_tests.jl"))
+
+    # `__init__` runs before every test, on disk as in memory.
+    loading = selected_after(root, "src/P.jl", "__init__() = nothing", "__init__() = println()")
+    @test names_in(loading) == every
+    @test any(occursin("`__init__`", reason) for reason in loading.full)
+    selector = Fallout.EditSelector(root; map = "map.toml", build = false)
+    source = read(joinpath(root, "src/P.jl"), String)
+    in_memory = Fallout.select_edit(selector, "src/P.jl", replace(source, "__init__() = nothing" => "__init__() = println()"))
+    @test names_in(in_memory) == every
+end
+
+@testset "a changed file selects the tests whose code names it" begin
+    root = mktempdir()
+    test_item_fixture(root)
+    selected(path, old, new) = names_in(selected_after(root, path, old, new))
+
+    @test selected("data/rows.csv", "1", "2") == ["rows"]
+    @test selected("data/labels.csv", "a", "b") == ["labels"]
+    @test selected("data/unread.csv", "1", "2") == String[]
+    @test selected("scripts/outer.jl", "include", "Base.include") == ["script"]
+    # The test names `outer.jl`, which names `inner.jl`.
+    @test selected("scripts/inner.jl", "inner() = 1", "inner() = 2") == ["script"]
+    @test selected("scripts/inner.jl", "inner() = 1", "inner() = 1 # note") == String[]
+
+    # Between two commits, the names are read from the later one.
+    before = read_map(joinpath(root, "map.toml"))
+    write_file(root, "scripts/inner.jl", "inner() = 2\n")
+    git_run(root, "commit", "-q", "-am", "inner")
+    @test names_in(select_testsets(root, before, before.commit, "HEAD")) == ["script"]
+end
+
 @testset "environment files of the package and the runner's project select the full suite" begin
     dependency_file = Fallout.dependency_file
     @test dependency_file("Project.toml", ["src"], ".")
