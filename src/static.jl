@@ -72,7 +72,11 @@ end
 """Whether an item invokes a configured testset macro."""
 extra_testset_item(item::TIA.Item, macros::AbstractVector{String})::Bool = item.kind == :other && any(macro_spec -> occursin(string("@", macro_name(macro_spec)), item.text), macros)
 
-"""The tracked file `path`'s functions with their code hashes and the identifiers each mentions, its other items, and its bindings' code; its testsets and its `export` lists (which do not change what inference sees) are left out."""
+"""
+The functions of the tracked file `path` with their code hashes, and its other `items` with the
+identifiers that each mentions. Its testsets are left out. So are its `export` lists, which do
+not change what inference sees.
+"""
 function file_inventory(items::AbstractVector{TIA.Item}, path::AbstractString, source::Bool, macros::AbstractVector{String})::FileInventory
     functions = [item for item in items if item.kind == :function]
     definitions = [Definition(String(path), item.header, item.first, item.last, source, ast_hash(item.text)) for item in functions]
@@ -256,8 +260,8 @@ function source_module(options::Options, test_module::Module)::Module
 end
 
 """Each source file's function headers, in file order: the map's `definitions`."""
-function definition_headers(definitions::AbstractVector{Definition}, source_files::AbstractVector{String})::Dict{String, Any}
-    return Dict{String, Any}(file => String[definition.header for definition in definitions if definition.source && definition.file == file] for file in source_files)
+function definition_headers(definitions::AbstractVector{Definition}, source_files::AbstractVector{<:AbstractString})::Dict{String, Any}
+    return Dict{String, Any}(String(file) => String[definition.header for definition in definitions if definition.source && definition.file == file] for file in source_files)
 end
 
 """The number of definitions before each source file's first source function."""

@@ -91,6 +91,26 @@ function package_modules(package::Module)::Vector{Module}
     return vcat(package, extensions)
 end
 
+"""
+    initializers(code)
+
+The compiled `__init__` functions of the package, its extensions and their inner modules. Each
+ran before every testset.
+"""
+function initializers(code::Code)::Vector{Core.MethodInstance}
+    modules = copy(code.modules)
+    for home in modules, name in names(home; all = true)
+        if isdefined(home, name)
+            inner = getglobal(home, name)
+            if inner isa Module && inner !== home && parentmodule(inner) === home
+                push!(modules, inner)
+            end
+        end
+    end
+    found = [Base.method_instance(getglobal(home, :__init__), ()) for home in modules if isdefined(home, :__init__)]
+    return Core.MethodInstance[instance for instance in found if instance !== nothing]
+end
+
 """Whether the map follows the code of `candidate`."""
 function in_code(code::Code, candidate::Module)::Bool
     root = Base.moduleroot(candidate)
@@ -317,7 +337,7 @@ Whether `item` can stand in the module of full name `path`. An item knows only t
 its file opens, so those must end the path. A test runner puts a shared setup in a module of
 its own choice, so there only the setup's name must be on the path.
 """
-function stands_in(item::Fallout.Item, path::AbstractVector{String})::Bool
+function stands_in(item::Fallout.Item, path::AbstractVector{<:AbstractString})::Bool
     if in_setup(item)
         return item.name in path
     end
@@ -435,14 +455,14 @@ function node_number!(graph::CodeGraph, queue::Vector{Any}, @nospecialize(target
 end
 
 """
-    CodeGraph(starts, code)
+    CodeGraph(starts, first_run, code)
 
-The graph of what the instances `starts` reach. Each comes with the names of the shared setups
-that its testset uses.
+The graph of what the instances `starts` reach, and the instances `first_run` that ran before
+them. Each start comes with the names of the shared setups that its testset uses.
 """
-function CodeGraph(starts::AbstractVector{Pair{Core.MethodInstance, Vector{Symbol}}}, code::Code)::CodeGraph
+function CodeGraph(starts::AbstractVector{Pair{Core.MethodInstance, Vector{Symbol}}}, first_run::AbstractVector{Core.MethodInstance}, code::Code)::CodeGraph
     graph, queue, index = CodeGraph(IdDict{Any, Int}(), Node[]), Any[], MethodIndex(code)
-    foreach(start -> node_number!(graph, queue, first(start)), starts)
+    foreach(instance -> node_number!(graph, queue, instance), vcat(first.(starts), first_run))
     follow!(graph, queue, code, index)
     for (start, named) in starts
         # The shared setups that a testset names ran as they loaded.
@@ -521,16 +541,16 @@ function connect!(graph::CodeGraph, queue::Vector{Any}, node::Node, instance::Co
 end
 
 """
-    reached(graph, start)
+    reached(graph, starts)
 
-The numbers of the tracked methods that `start` reaches through edges and links
+The numbers of the tracked methods that the instances `starts` reach through edges and links
 (`definition_number`). A callable type leads to an instance only once the code reached so far
 names every function it `needs`.
 """
-function reached(graph::CodeGraph, start::Core.MethodInstance)::Set{Int}
-    first_node = graph.numbers[start]
-    seen, queue = falses(length(graph.nodes)), [first_node]
-    seen[first_node] = true
+function reached(graph::CodeGraph, starts::AbstractVector{Core.MethodInstance})::Set{Int}
+    queue = unique(graph.numbers[start] for start in starts)
+    seen = falses(length(graph.nodes))
+    seen[queue] .= true
     made, waiting = Base.IdSet{Core.TypeName}(), IdDict{Core.TypeName, Vector{Int}}()
     definitions = Set{Int}()
     function visit!(next::Int, gated::Bool)::Nothing
@@ -588,9 +608,9 @@ function build(
         commit::AbstractString,
     )::Nothing
     layout = Fallout.Layout(root; tests, suites = "", suite_pattern = Fallout.DEFAULT_SUITE_PATTERN)
-    Fallout.require_committed(root, commit, layout, runner, sources, project)
     # A branch or `HEAD` moves; the map must keep naming this tree.
     revision = String(strip(Fallout.git(root, "rev-parse", "--verify", string(commit, "^{commit}"))))
+    Fallout.require_committed(root, revision, layout, runner, sources, project)
     snapshot = Fallout.Snapshot(String(root), "")
     located = Fallout.test_items(snapshot, layout)
     names = [entry.item.name for entry in located if entry.item.kind == :testset]
@@ -617,8 +637,9 @@ function build(
     setup_names = Set(String.(nameof.(setups)))
     used = Dict(entry.item.name => Symbol.(collect(intersect(entry.item.mentions, setup_names))) for entry in located if entry.item.kind == :testset)
     code = Code(package, setups, items, StaticMap.placements_of(root, definitions))
-    graph = CodeGraph([start => used[name] for (name, start) in starts], code)
-    walks = Dict(name => Threads.@spawn(reached(graph, start)) for (name, start) in starts)
+    first_run = initializers(code)
+    graph = CodeGraph([start => used[name] for (name, start) in starts], first_run, code)
+    walks = Dict(name => Threads.@spawn(reached(graph, [start; first_run])) for (name, start) in starts)
     offsets = StaticMap.source_offsets(definitions)
     is_source = Set(source_files)
     written = Dict(

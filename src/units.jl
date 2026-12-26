@@ -273,10 +273,11 @@ edge_targets(edge::Any)::Vector{Core.MethodInstance} = Core.MethodInstance[]
 
 "`code` and the compiled versions chained after it."
 function code_chain(code::Core.CodeInstance)::Vector{Core.CodeInstance}
-    if isdefined(code, :next)
-        return vcat(code, code_chain(code.next))
+    versions = [code]
+    while isdefined(last(versions), :next)
+        push!(versions, last(versions).next)
     end
-    return [code]
+    return versions
 end
 
 """

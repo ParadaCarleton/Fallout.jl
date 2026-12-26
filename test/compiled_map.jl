@@ -37,6 +37,14 @@ read_deep() = DEEP
 end
 const OUTER = Rules.make_deep()
 read_outer() = OUTER
+const STATE = Ref(0)
+initialize!() = (STATE[] = 1)
+__init__() = (initialize!(); nothing)
+module Started
+const COUNT = Ref(0)
+count_up!() = (COUNT[] += 1)
+__init__() = (count_up!(); nothing)
+end
 default_handler() = 8
 const HANDLERS = Dict{Symbol, Function}()
 HANDLERS[:default] = default_handler
@@ -178,7 +186,10 @@ end
     # A relative path starts at the root, as `select` reads it.
     map = read_map(joinpath(root, "maps", "map.toml"))
     reach(name::AbstractString)::Set{String} = get(map.testsets[name].functions, "src/CompiledFixture.jl", Set{String}())
-    @test reach("plain") == Set(["plain(x)", "nested(x)"])
+    # Every testset runs after the initializers of the package and of its inner modules.
+    first_run = Set(["__init__()", "initialize!()", "count_up!()"])
+    @test all(issubset(first_run, reach(name)) for (name, coverage) in map.testsets if coverage.status == "ok")
+    @test setdiff(reach("plain"), first_run) == Set(["plain(x)", "nested(x)"])
     @test map.testsets["plain"].ms == 5
     @test map.commit == strip(git_run(root, "rev-parse", "HEAD"))
     @test "keyed(x;scale=2)" in reach("keyed")
@@ -208,7 +219,7 @@ end
     @test Tuple{typeof(overloads), Int} in edges && !(Tuple{typeof(overloads), String} in edges)
     @test "overloaded(x::String)" in reach("both")
     # No function of the source holds `macro_made`, so the map names the macro that wrote it.
-    @test isempty(reach("made"))
+    @test issubset(reach("made"), first_run)
     @test "made" in map.testsets["made"].names
     @test isempty(map.testsets["plain"].names)
     @test map.testsets["failed"].status == "no-coverage"
