@@ -26,8 +26,8 @@ The code whose reach a map records: the package under test with its extensions, 
 of the tests and of the scripts that they include. `setups` are the modules of the shared test
 setups.
 
-`loaded` holds, for each name that code at the top level of a file assigns, the identifiers in
-that code. Such code runs as its module loads, which leaves no edge.
+`loaded` holds, for each name that code at the top level of a file assigns, the items that
+assign it. Such code runs as its module loads, which leaves no edge.
 
 `items` are the parsed items of the tracked files, and `files` the numbers of each file's items.
 `found` keeps where each method is written (`definition_number`).
@@ -36,7 +36,7 @@ struct Code
     package::Module
     modules::Vector{Module}
     setups::Vector{Module}
-    loaded::Dict{Symbol, Set{String}}
+    loaded::Dict{Symbol, Vector{Fallout.Item}}
     items::Vector{Fallout.Located}
     files::Dict{String, Vector{Int}}
     placements::StaticMap.Placements
@@ -48,12 +48,12 @@ function Code(
         package::Module, setups::AbstractVector{Module}, items::AbstractVector{Fallout.Located},
         placements::StaticMap.Placements,
     )::Code
-    loaded = Dict{Symbol, Set{String}}()
-    for located in items
-        if located.item.kind == :binding
-            for name in located.item.keys
-                union!(get!(Set{String}, loaded, Symbol(name)), located.item.mentions)
-            end
+    loaded = Dict{Symbol, Vector{Fallout.Item}}()
+    for item in Iterators.map(located -> located.item, items)
+        # An assignment has no name of its own, and the code of a shared setup has the setup's.
+        # Any other binding is a struct or a macro, which runs nothing as it loads.
+        if item.kind == :binding && (isempty(item.name) || item.name == item.scope)
+            foreach(name -> push!(get!(Vector{Fallout.Item}, loaded, Symbol(name)), item), item.keys)
         end
     end
     files = Dict{String, Vector{Int}}()
@@ -277,8 +277,10 @@ function mention!(found::Base.IdSet{Any}, code::Code, part::GlobalRef)::Nothing
     if isdefined(part.mod, part.name)
         named = getglobal(part.mod, part.name)
         mention_callable!(found, named)
-        if !(named isa Union{Function, Type, Module}) && in_code(code, part.mod)
-            push!(found, typeof(named))
+        if in_code(code, part.mod)
+            if !(named isa Union{Function, Type, Module})
+                push!(found, typeof(named))
+            end
             load_mentions!(found, code, part.mod, part.name)
         end
     end
@@ -286,18 +288,37 @@ function mention!(found::Base.IdSet{Any}, code::Code, part::GlobalRef)::Nothing
 end
 
 """
+    load_identifiers(code, owner, name)
+
+The identifiers in the code that assigns `name` of module `owner` as the module loads. An item
+knows only the modules that its file opens, so those must end the module's path.
+"""
+function load_identifiers(code::Code, owner::Module, name::Symbol)::Vector{Symbol}
+    path = String[String(part) for part in fullname(owner)]
+    found = Set{String}()
+    for item in get(Vector{Fallout.Item}, code.loaded, name)
+        opened = split(item.scope, '.'; keepempty = false)
+        if length(opened) <= length(path) && opened == path[(end - length(opened) + 1):end]
+            union!(found, item.mentions)
+        end
+    end
+    return Symbol.(collect(found))
+end
+
+"""
     load_mentions!(found, code, home, name)
 
-Add the callable types named by the code that assigns `name` of module `home` as the module
-loads, through the other names of that kind that it uses. Each name is read in the module that
-owns the assignment, and in the modules that the assignment names (`Rules.make()`).
+Add the callable types named by the code that assigns `name` of module `home` as it loads.
+Other names that such code assigns lead on to their own code.
+The module that owns the assignment gives each name its meaning. So do the modules that the
+assignment names (`Rules.make()`).
 """
 function load_mentions!(found::Base.IdSet{Any}, code::Code, home::Module, name::Symbol)::Nothing
     first_binding = (Base.binding_module(home, name), name)
     seen, queue = Set{Tuple{Module, Symbol}}([first_binding]), [first_binding]
     while !isempty(queue)
         owner, assigned = pop!(queue)
-        identifiers = Symbol.(collect(get(Set{String}, code.loaded, assigned)))
+        identifiers = load_identifiers(code, owner, assigned)
         places = [owner]
         for place in places, identifier in Iterators.filter(identifier -> isdefined(place, identifier), identifiers)
             named = getglobal(place, identifier)
@@ -541,8 +562,8 @@ A testset's `names` are those that select it when a change touches them: the nam
 statements (a macro call, a struct) that wrote a method it reaches.
 """
 function build(
-        root::AbstractString, map_path::AbstractString, bodies::AbstractDict{String, <:Function};
-        package::Module, setups::AbstractVector{Module}, milliseconds::AbstractDict{String, <:Integer}, tests::AbstractString,
+        root::AbstractString, map_path::AbstractString, bodies::AbstractDict{<:AbstractString, <:Function};
+        package::Module, setups::AbstractVector{Module}, milliseconds::AbstractDict{<:AbstractString, <:Integer}, tests::AbstractString,
         sources::AbstractVector{<:AbstractString}, runner::AbstractString, project::AbstractString,
         commit::AbstractString,
     )::Nothing
@@ -557,9 +578,10 @@ function build(
     end
     source_files = Fallout.snapshot_source_files(snapshot, sources)
     files = unique(vcat(source_files, [entry.path for entry in located]))
+    parsed = Dict(path => Fallout.items_at(snapshot, path, true) for path in files)
     definitions = collect(
         StaticMap.Definition,
-        Iterators.flatten((StaticMap.file_inventory(snapshot, path, path in source_files, String[]).functions for path in files)),
+        Iterators.flatten((StaticMap.file_inventory(parsed[path], path, path in source_files, String[]).functions for path in files)),
     )
     starts = Dict{String, Core.MethodInstance}()
     for (name, body) in bodies
@@ -569,7 +591,7 @@ function build(
         end
         starts[name] = instance
     end
-    items = vcat(located, [Fallout.Located(path, item) for path in source_files for item in Fallout.items_at(snapshot, path, true)])
+    items = vcat(located, [Fallout.Located(path, item) for path in source_files for item in parsed[path]])
     setup_names = Set(String.(nameof.(setups)))
     used = Dict(entry.item.name => Symbol.(collect(intersect(entry.item.mentions, setup_names))) for entry in located if entry.item.kind == :testset)
     code = Code(package, setups, items, StaticMap.placements_of(root, definitions))

@@ -162,7 +162,7 @@ Fallout.CompiledMap.build(root, "test-impact-map.toml", bodies;
 its time. `setups` are the modules of the shared test setups. Leave out a testset that failed: `select` then picks it after every Julia edit.
 
 - A call that Julia looks up as it runs leaves no edge. The walk follows each function in a
-  compiled signature, and each function that a source names without an edge to it.
+  compiled signature, and each function that a reached source names.
 - It enters a method through its callable's type only once the code reached so far names every
   function type in the method's signature.
 - Code at the top level of a file runs as its module loads. A source that names a constant

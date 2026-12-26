@@ -2761,6 +2761,11 @@ list the same definitions; a testset mapped twice is an error.
 """
 function merge_maps(out::AbstractString, inputs::AbstractVector{<:AbstractString})::Nothing
     documents = [TOML.parsefile(input) for input in inputs]
+    for (input, document) in zip(inputs, documents)
+        if get(document["meta"], "compiled", false)
+            error(input, " comes from one process that ran the whole suite, so it is no shard to merge")
+        end
+    end
     reference = first(documents)
     for (input, document) in zip(inputs, documents)
         same_meta = all(

@@ -73,8 +73,7 @@ end
 extra_testset_item(item::TIA.Item, macros::AbstractVector{String})::Bool = item.kind == :other && any(macro_spec -> occursin(string("@", macro_name(macro_spec)), item.text), macros)
 
 """The tracked file `path`'s functions with their code hashes and the identifiers each mentions, its other items, and its bindings' code; its testsets and its `export` lists (which do not change what inference sees) are left out."""
-function file_inventory(snapshot::TIA.Snapshot, path::AbstractString, source::Bool, macros::AbstractVector{String})::FileInventory
-    items = TIA.items_at(snapshot, path, true)
+function file_inventory(items::AbstractVector{TIA.Item}, path::AbstractString, source::Bool, macros::AbstractVector{String})::FileInventory
     functions = [item for item in items if item.kind == :function]
     definitions = [Definition(String(path), item.header, item.first, item.last, source, ast_hash(item.text)) for item in functions]
     others = [OtherItem(String(path), String(item.name), ast_hash(item.text), other_mentions(item.text)) for item in items if item.kind != :function && item.kind != :testset && !extra_testset_item(item, macros) && !startswith(item.text, "export ")]
@@ -352,7 +351,7 @@ function prepare(options::Options)::Preparation
     source_files = collect(String, Iterators.flatten((tracked_files(options.root, directory) for directory in options.sources)))
     files = unique(vcat(source_files, test_files))
     inventories = FileInventory[
-        file_inventory(snapshot, path, path in source_files, options.extra_testset_macros)
+        file_inventory(TIA.items_at(snapshot, path, true), path, path in source_files, options.extra_testset_macros)
             for path in files
     ]
     definitions = collect(Definition, Iterators.flatten((inventory.functions for inventory in inventories)))

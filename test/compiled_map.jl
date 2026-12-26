@@ -37,6 +37,19 @@ read_deep() = DEEP
 end
 const OUTER = Rules.make_deep()
 read_outer() = OUTER
+choose_handler() = plain
+const CHOSEN = choose_handler()
+run_chosen(x) = CHOSEN(x)
+module Left
+prepare() = 1
+const DEFAULT = 2
+read_default() = DEFAULT
+end
+module Right
+prepare() = 3
+const DEFAULT = prepare()
+read_default() = DEFAULT
+end
 struct Handler end
 (handler::Handler)(x) = x + 9
 const HANDLER = Handler()
@@ -94,6 +107,15 @@ end
 @testitem "named module" begin
     CompiledFixture.read_outer()
 end
+@testitem "chosen" begin
+    CompiledFixture.run_chosen(1)
+end
+@testitem "left" begin
+    CompiledFixture.Left.read_default()
+end
+@testitem "right" begin
+    CompiledFixture.Right.read_default()
+end
 @testitem "handled" begin
     CompiledFixture.handled(1)
 end
@@ -140,15 +162,15 @@ end
         package, setups = [Base.invokelatest(getglobal, Main, :Shared)], milliseconds = Dict("plain" => 5), tests = "test", sources = ["src"], runner = "test/runtests.jl",
         project = ".", commit = String(strip(git_run(root, "rev-parse", "HEAD"))),
     )
-    build(chosen::Dict{String, Function})::Nothing = Base.invokelatest(Fallout.CompiledMap.build, root, "maps/map.toml", chosen; options...)
+    build(chosen::AbstractDict{<:AbstractString, <:Function})::Nothing = Base.invokelatest(Fallout.CompiledMap.build, root, "maps/map.toml", chosen; options...)
     @test_throws "has not run" build(bodies)
     foreach(Base.invokelatest, values(bodies))
-    @test_throws "no testset in test is called absent" build(Dict{String, Function}("absent" => bodies["plain"]))
+    @test_throws "no testset in test is called absent" build(Dict("absent" => bodies["plain"]))
     build(bodies)
 
     # A relative path starts at the root, as `select` reads it.
     map = read_map(joinpath(root, "maps", "map.toml"))
-    reach(name::String)::Set{String} = get(map.testsets[name].functions, "src/CompiledFixture.jl", Set{String}())
+    reach(name::AbstractString)::Set{String} = get(map.testsets[name].functions, "src/CompiledFixture.jl", Set{String}())
     @test reach("plain") == Set(["plain(x)", "nested(x)"])
     @test map.testsets["plain"].ms == 5
     @test "keyed(x;scale=2)" in reach("keyed")
@@ -163,6 +185,10 @@ end
     @test !("eager()" in reach("plain"))
     @test "make_deep()" in reach("nested module")
     @test "make_deep()" in reach("named module")
+    @test "choose_handler()" in reach("chosen")
+    # Both modules have a `prepare` and a `DEFAULT`; only one calls the first to make the second.
+    @test !("prepare()" in reach("left"))
+    @test "prepare()" in reach("right")
     @test "(handler::Handler)(x)" in reach("handled")
     @test !("(handler::Handler)(x)" in reach("plain"))
     # The call with an edge does not hide the other one, which Julia looks up as it runs.
@@ -177,6 +203,8 @@ end
     @test isempty(map.testsets["plain"].names)
     @test map.testsets["failed"].status == "no-coverage"
     @test !any("unused(x)" in reach(name) for name in keys(map.testsets))
+
+    @test_throws "no shard to merge" Fallout.merge_maps(joinpath(root, "maps", "merged.toml"), [joinpath(root, "maps", "map.toml")])
 
     source = read(joinpath(root, "src/CompiledFixture.jl"), String)
     write_file(root, "src/CompiledFixture.jl", replace(source, "task_body() = 7" => "task_body() = 8"))
