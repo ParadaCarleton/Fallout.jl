@@ -116,13 +116,13 @@ function callable_place(parameters::Core.SimpleVector)::Int
 end
 
 """The type of the callable that signature `signature` calls, keywords or not."""
-function called_type(signature::Type)::Any
+function called_type(@nospecialize(signature::Type))::Any
     parameters = Base.unwrap_unionall(signature).parameters
     return Base.rewrap_unionall(Base.unwrapva(parameters[callable_place(parameters)]), signature)
 end
 
 """The type that calls of `type`'s constructors have. An abstract type stands for its own alone, not for its subtypes'."""
-function constructor_type(type::Type)::Type
+function constructor_type(@nospecialize(type::Type))::Type
     if isabstracttype(type)
         return Type{type}
     end
@@ -130,7 +130,7 @@ function constructor_type(type::Type)::Type
 end
 
 """A callable's type with every parameter free, as `mentions` gives it."""
-function free_type(type::Any)::Any
+function free_type(@nospecialize(type::Any))::Any
     body = Base.unwrap_unionall(type)
     if body isa TypeVar
         return free_type(body.ub)
@@ -143,7 +143,7 @@ function free_type(type::Any)::Any
 end
 
 """The names under which a method of callables of type `type` can stand: its own and those of the types above it."""
-function callable_names(type::Any)::Vector{Core.TypeName}
+function callable_names(@nospecialize(type::Any))::Vector{Core.TypeName}
     inner = Base.unwrap_unionall(type)
     if Base.isType(inner)
         inner = Base.unwrap_unionall(first(inner.parameters))
@@ -184,9 +184,10 @@ function MethodIndex(code::Code)::MethodIndex
 end
 
 """The tracked methods of callables of type `type`, those that take their keywords included."""
-function methods_of(index::MethodIndex, type::Any)::Vector{Method}
-    listed = Iterators.flatten((index.general, (get(index.named, name, ()) for name in callable_names(type))...))
-    return Method[method for (callable, method) in listed if typeintersect(callable, type) !== Union{}]
+function methods_of(index::MethodIndex, @nospecialize(type::Any))::Vector{Method}
+    lists = [index.general]
+    append!(lists, [index.named[name] for name in callable_names(type) if haskey(index.named, name)])
+    return Method[method for listed in lists for (callable, method) in listed if typeintersect(callable, type) !== Union{}]
 end
 
 """
@@ -194,7 +195,7 @@ end
 
 Add every data type inside `type` to `seen`: itself, its parameters, and what a closure captures.
 """
-function inner_types!(seen::Base.IdSet{Any}, type::Any)::Nothing
+function inner_types!(seen::Base.IdSet{Any}, @nospecialize(type::Any))::Nothing
     body = Base.unwrap_unionall(type)
     if body isa Union
         inner_types!(seen, body.a)
@@ -272,7 +273,7 @@ function mention!(found::Base.IdSet{Any}, code::Code, part::Core.ReturnNode)::No
     return isdefined(part, :val) ? mention!(found, code, part.val) : nothing
 end
 mention!(found::Base.IdSet{Any}, code::Code, part::Core.GotoIfNot)::Nothing = mention!(found, code, part.cond)
-mention!(::Base.IdSet{Any}, ::Code, ::Any)::Nothing = nothing
+mention!(::Base.IdSet{Any}, ::Code, @nospecialize(::Any))::Nothing = nothing
 
 """Add the type of `callable`, when it is one. A closure's type stands for calls of the closure, any other type for its constructors."""
 function mention_callable!(found::Base.IdSet{Any}, callable::Function)::Nothing
@@ -281,7 +282,7 @@ function mention_callable!(found::Base.IdSet{Any}, callable::Function)::Nothing
     end
     return nothing
 end
-function mention_callable!(found::Base.IdSet{Any}, callable::Type)::Nothing
+function mention_callable!(found::Base.IdSet{Any}, @nospecialize(callable::Type))::Nothing
     body = Base.unwrap_unionall(callable)
     if body isa DataType
         built = body.name.wrapper
@@ -289,7 +290,7 @@ function mention_callable!(found::Base.IdSet{Any}, callable::Type)::Nothing
     end
     return nothing
 end
-mention_callable!(::Base.IdSet{Any}, ::Any)::Nothing = nothing
+mention_callable!(::Base.IdSet{Any}, @nospecialize(::Any))::Nothing = nothing
 
 # ---------------------------------------------------------------------------------------
 # The graph of compiled code
@@ -320,7 +321,7 @@ struct CodeGraph
 end
 
 """The number of `target`'s node; a new one waits in `queue` for its edges."""
-function node_number!(graph::CodeGraph, queue::Vector{Any}, target::Any)::Int
+function node_number!(graph::CodeGraph, queue::Vector{Any}, @nospecialize(target::Any))::Int
     return get!(graph.numbers, target) do
         push!(queue, target)
         push!(graph.nodes, Node(!(target isa Core.MethodInstance), 0, Int[], Int[], Core.TypeName[], Core.TypeName[]))
@@ -364,7 +365,7 @@ function follow!(graph::CodeGraph, queue::Vector{Any}, code::Code, index::Method
 end
 
 """Give a callable type's node its edges: the compiled instances of the tracked methods that it can call."""
-function connect!(graph::CodeGraph, queue::Vector{Any}, node::Node, type::Any, ::Code, index::MethodIndex)::Nothing
+function connect!(graph::CodeGraph, queue::Vector{Any}, node::Node, @nospecialize(type::Any), ::Code, index::MethodIndex)::Nothing
     for method in methods_of(index, type)
         for instance in Base.specializations(method)
             if typeintersect(called_type(instance.specTypes), type) !== Union{}
