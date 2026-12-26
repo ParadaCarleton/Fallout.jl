@@ -14,11 +14,17 @@ using TOML: TOML
 """CodeTracking's id. When it is loaded, Revise may have moved a method since Julia recorded its line."""
 const CODE_TRACKING = Base.PkgId(Base.UUID("da1fd8a2-8d9e-5ec2-8556-3022fb5608a2"), "CodeTracking")
 
-"""The current file and line of `method`, from CodeTracking when `tracker` holds it."""
-method_place(::Nothing, method::Method)::Tuple{String, Int} = (String(method.file), Int(method.line))
-function method_place(tracker::Module, method::Method)::Tuple{String, Int}
+"""The file and the line where a method is written."""
+const Place = @NamedTuple{file::String, line::Int}
+
+"""A testset's compiled body, and the names of the shared setups that the testset uses."""
+const Start = @NamedTuple{instance::Core.MethodInstance, setups::Vector{Symbol}}
+
+"""The current place of `method`, from CodeTracking when `tracker` holds it."""
+method_place(::Nothing, method::Method)::Place = (; file = String(method.file), line = Int(method.line))
+function method_place(tracker::Module, method::Method)::Place
     file, line = Base.invokelatest(getglobal(tracker, :whereis), method)
-    return (String(file), Int(line))
+    return (; file = String(file), line = Int(line))
 end
 
 """
@@ -113,17 +119,19 @@ end
     load_calls(code)
 
 The callable types that a package runs as it loads, before every testset: its `__init__`
-functions, and what its top-level statements name (`register_defaults!()`). A macro call is
-left out, since it mostly defines something.
+functions, and what its top-level statements call (`register_defaults!()`).
 """
 function load_calls(code::Code)::Base.IdSet{Any}
     found = Base.IdSet{Any}()
-    statements = [located.item for located in code.items if located.item.kind == :other && !startswith(located.item.text, '@') && !declaration(located.item)]
+    statements = [
+        (; located.item, parsed = Meta.parseall(located.item.text))
+            for located in code.items if located.item.kind == :other && !declaration(located.item)
+    ]
     for home in inner_modules(code)
         path = String.(collect(fullname(home)))
-        for item in statements
-            if stands_in(item, path)
-                foreach(name -> mention!(found, code, GlobalRef(home, Symbol(name))), item.mentions)
+        for statement in statements
+            if stands_in(statement.item, path)
+                called!(found, code, home, statement.parsed, false)
             end
         end
         if isdefined(home, :__init__)
@@ -132,6 +140,55 @@ function load_calls(code::Code)::Base.IdSet{Any}
     end
     return found
 end
+
+"""
+    called!(found, code, home, part, in_call)
+
+Add the callable types that `part` of a top-level statement of module `home` calls or hands to
+a call. A definition calls nothing yet. `in_call` tells whether `part` stands in a call.
+"""
+function called!(found::Base.IdSet{Any}, code::Code, home::Module, part::Expr, in_call::Bool)::Nothing
+    if defines(part) || (part.head == :macrocall && macro_symbol(first(part.args)) in LOAD_FREE_MACROS)
+        return nothing
+    elseif part.head == :. && last(part.args) isa QuoteNode
+        owner = named_module(home, first(part.args))
+        return owner === nothing ? nothing : called!(found, code, owner, last(part.args).value, in_call)
+    elseif part.head == :macrocall
+        return foreach(argument -> called!(found, code, home, argument, in_call), part.args[3:end])
+    elseif part.head == :call && first(part.args) == :typeof
+        return nothing
+    end
+    return foreach(argument -> called!(found, code, home, argument, in_call || part.head in (:call, :.)), part.args)
+end
+called!(found::Base.IdSet{Any}, code::Code, home::Module, part::Symbol, in_call::Bool)::Nothing =
+    in_call ? mention!(found, code, GlobalRef(home, part)) : nothing
+called!(::Base.IdSet{Any}, ::Code, ::Module, @nospecialize(::Any), ::Bool)::Nothing = nothing
+
+"""Macros whose code leaves nothing behind for a test: docstrings and precompile workloads."""
+const LOAD_FREE_MACROS = (Symbol("@doc"), Symbol("@compile_workload"), Symbol("@setup_workload"))
+
+"""The name of an invoked macro, without its module."""
+macro_symbol(name::Symbol)::Symbol = name
+macro_symbol(name::GlobalRef)::Symbol = name.name
+macro_symbol(name::Expr)::Symbol = last(name.args).value
+
+"""The module that `part` (`Registry` or `Rules.Registry`) names in `home`, or `nothing`."""
+function named_module(home::Module, part::Symbol)::Union{Nothing, Module}
+    named = isdefined(home, part) ? getglobal(home, part) : nothing
+    return named isa Module ? named : nothing
+end
+function named_module(home::Module, part::Expr)::Union{Nothing, Module}
+    owner = part.head == :. && last(part.args) isa QuoteNode ? named_module(home, first(part.args)) : nothing
+    return owner === nothing ? nothing : named_module(owner, last(part.args).value)
+end
+named_module(::Module, @nospecialize(::Any))::Nothing = nothing
+
+"""Whether `part` defines a function, a macro or a type."""
+defines(part::Expr)::Bool = part.head in (:function, :macro, :struct, :abstract, :primitive) || (part.head == :(=) && has_arguments(first(part.args)))
+
+"""Whether the left side of an assignment is a function's signature (`f(x)::Int where {T}`)."""
+has_arguments(left::Expr)::Bool = left.head == :call || (left.head in (:where, :(::)) && has_arguments(first(left.args)))
+has_arguments(@nospecialize(::Any))::Bool = false
 
 """Whether `item` only declares names: `using`, `import`, `export` or `public`."""
 declaration(item::Fallout.Item)::Bool = occursin(r"^\s*(using|import|export|public)\b", item.text)
@@ -173,7 +230,7 @@ function definition_number(code::Code, method::Method)::Int
         if !in_code(code, method.module)
             return 0
         end
-        file, line = method_place(code.tracker, method)
+        (; file, line) = method_place(code.tracker, method)
         path = tracked_file(code, file)
         if isempty(path)
             return 0
@@ -488,22 +545,21 @@ end
 """
     CodeGraph(starts, code)
 
-The graph of what the instances `starts` reach, and of what ran before them. Each start comes
-with the names of the shared setups that its testset uses.
+The graph of what the instances of `starts` reach, and of what ran before them.
 """
-function CodeGraph(starts::AbstractVector{Pair{Core.MethodInstance, Vector{Symbol}}}, code::Code)::CodeGraph
+function CodeGraph(starts::AbstractVector{Start}, code::Code)::CodeGraph
     before = Node(false, 0, Int[], Int[], Core.TypeName[], Core.TypeName[])
     graph, queue, index = CodeGraph(IdDict{Any, Int}(), [before]), Any[], MethodIndex(code)
     link!(graph, queue, graph.nodes[LOAD_NODE], load_calls(code), index)
-    foreach(start -> node_number!(graph, queue, first(start)), starts)
+    foreach(start -> node_number!(graph, queue, start.instance), starts)
     follow!(graph, queue, code, index)
-    for (start, named) in starts
+    for start in starts
         # The shared setups that a testset names ran as they loaded.
         found = Base.IdSet{Any}()
-        for setup in Iterators.filter(setup -> nameof(setup) in named, code.setups)
+        for setup in Iterators.filter(setup -> nameof(setup) in start.setups, code.setups)
             load_mentions!(found, code, setup, nameof(setup))
         end
-        link!(graph, queue, graph.nodes[graph.numbers[start]], found, index)
+        link!(graph, queue, graph.nodes[graph.numbers[start.instance]], found, index)
     end
     follow!(graph, queue, code, index)
     # A function that no source names comes from generated code or a file's top level: ask nothing of it.
@@ -661,20 +717,20 @@ function build(
         StaticMap.Definition,
         Iterators.flatten((StaticMap.function_definitions(parsed[path], path, path in source_files) for path in files)),
     )
-    starts = Dict{String, Core.MethodInstance}()
+    setup_names = Set(String.(nameof.(setups)))
+    used = Dict(entry.item.name => Symbol.(collect(intersect(entry.item.mentions, setup_names))) for entry in located if entry.item.kind == :testset)
+    starts = Dict{String, Start}()
     for (name, body) in bodies
         instance = Base.method_instance(body, ())
         if instance === nothing || !isdefined(instance, :cache)
             error("testset ", name, " has not run in this process")
         end
-        starts[name] = instance
+        starts[name] = (; instance, setups = used[name])
     end
     items = vcat(located, [Fallout.Located(path, item) for path in source_files for item in parsed[path]])
-    setup_names = Set(String.(nameof.(setups)))
-    used = Dict(entry.item.name => Symbol.(collect(intersect(entry.item.mentions, setup_names))) for entry in located if entry.item.kind == :testset)
     code = Code(package, setups, items, StaticMap.placements_of(root, definitions), world)
-    graph = CodeGraph([start => used[name] for (name, start) in starts], code)
-    walks = Dict(name => Threads.@spawn(reached(graph, start)) for (name, start) in starts)
+    graph = CodeGraph(collect(Start, values(starts)), code)
+    walks = Dict(name => Threads.@spawn(reached(graph, start.instance)) for (name, start) in starts)
     offsets = StaticMap.source_offsets(definitions)
     is_source = Set(source_files)
     written = Dict(

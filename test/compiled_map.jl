@@ -45,6 +45,21 @@ __init__() = (initialize!(); nothing)
 const DEFAULTS = Ref(0)
 register_defaults!() = (DEFAULTS[] = 1)
 register_defaults!()
+only_named() = 1
+static_call!() = (DEFAULTS[] += 1)
+@static if true
+    static_call!()
+    lazy() = only_named()
+end
+module Registry
+register!() = nothing
+end
+Registry.register!()
+struct Row
+    rank::Int
+end
+Base.isless(left::Row, right::Row) = left.rank < right.rank
+sort_rows() = sort([Row(2), Row(1)])
 module Started
 const COUNT = Ref(0)
 count_up!() = (COUNT[] += 1)
@@ -127,6 +142,9 @@ end
 @testitem "replaced" begin
     CompiledFixture.uses_helper()
 end
+@testitem "sorted" begin
+    CompiledFixture.sort_rows()
+end
 @testitem "registered" begin
     CompiledFixture.dispatch()
 end
@@ -190,6 +208,7 @@ end
     foreach(Base.invokelatest, values(bodies))
     # Replace a method after the body that calls it: its old edges must count.
     Core.eval(package, :(helper() = 7))
+    Core.eval(package, :(Base.isless(left::Row, right::Row) = left.rank > right.rank))
     @test_throws "no testset in test is called absent" build(Dict("absent" => bodies["plain"]))
     build(bodies)
 
@@ -197,7 +216,7 @@ end
     map = read_map(joinpath(root, "maps", "map.toml"))
     reach(name::AbstractString)::Set{String} = get(map.testsets[name].functions, "src/CompiledFixture.jl", Set{String}())
     # Every testset runs after what the package and its inner modules run as they load.
-    first_run = Set(["__init__()", "initialize!()", "count_up!()", "register_defaults!()"])
+    first_run = Set(["__init__()", "initialize!()", "count_up!()", "register_defaults!()", "static_call!()", "register!()"])
     @test all(issubset(first_run, reach(name)) for (name, coverage) in map.testsets if coverage.status == "ok")
     @test setdiff(reach("plain"), first_run) == Set(["plain(x)", "nested(x)"])
     @test map.testsets["plain"].ms == 5
@@ -217,6 +236,9 @@ end
     @test "default_handler()" in reach("registered")
     @test !("default_handler()" in reach("table"))
     @test "helper()" in reach("replaced")
+    @test any(startswith("Base.isless("), reach("sorted"))
+    # A definition inside `@static` calls nothing as the package loads.
+    @test !("only_named()" in reach("plain"))
     @test "choose_handler()" in reach("chosen")
     # Both modules have a `prepare` and a `DEFAULT`; only one calls the first to make the second.
     @test !("prepare()" in reach("left"))
@@ -243,6 +265,11 @@ end
     @test names_in(select_testsets(root, map, map.commit, "")) == ["failed", "task"]
     write_file(root, "src/CompiledFixture.jl", replace(source, "overloaded(x::String) = 2" => "overloaded(x::String) = 5"))
     @test names_in(select_testsets(root, map, map.commit, "")) == ["both", "failed"]
+    write_file(root, "src/CompiledFixture.jl", replace(source, "left.rank < right.rank" => "left.rank <= right.rank"))
+    order_edit = names_in(select_testsets(root, map, map.commit, ""))
+    @test "sorted" in order_edit && !("plain" in order_edit)
+    write_file(root, "src/CompiledFixture.jl", replace(source, "register!() = nothing" => "register!() = 1"))
+    @test length(names_in(select_testsets(root, map, map.commit, ""))) == length(map.testsets)
     write_file(root, "src/CompiledFixture.jl", replace(source, ":(\$name() = 3)" => ":(\$name() = 4)"))
     macro_edit = select_testsets(root, map, map.commit, "")
     @test names_in(macro_edit) == ["failed", "made"]
@@ -270,8 +297,8 @@ end
     tracker = Module(:Tracker)
     Core.eval(tracker, :(whereis(method::Method) = ("moved.jl", 12)))
     method = only(methods(Fallout.ranges_text))
-    @test Base.invokelatest(Fallout.CompiledMap.method_place, tracker, method) == ("moved.jl", 12)
-    @test last(Fallout.CompiledMap.method_place(nothing, method)) == method.line
+    @test Base.invokelatest(Fallout.CompiledMap.method_place, tracker, method) == (; file = "moved.jl", line = 12)
+    @test Fallout.CompiledMap.method_place(nothing, method).line == method.line
 end
 
 @testset "callable types are read from every form a signature takes" begin

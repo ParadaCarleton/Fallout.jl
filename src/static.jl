@@ -284,7 +284,7 @@ end
 The source functions among the definitions `numbers`, as a testset's `functions` in the map:
 positions in each file's headers. `offsets` are those of `source_offsets`.
 """
-function function_positions(definitions::AbstractVector{Definition}, offsets::AbstractDict{String, Int}, numbers::AbstractSet{Int})::Dict{String, Any}
+function function_positions(definitions::AbstractVector{Definition}, offsets::AbstractDict{<:AbstractString, <:Integer}, numbers::AbstractSet{<:Integer})::Dict{String, Any}
     by_file = Dict{String, Vector{Int}}()
     for number in numbers
         if definitions[number].source
@@ -294,19 +294,22 @@ function function_positions(definitions::AbstractVector{Definition}, offsets::Ab
     return Dict{String, Any}(file => TIA.ranges_text(reached .- offsets[file]) for (file, reached) in by_file)
 end
 
+"""A testset's status, and the numbers of the definitions that it reaches."""
+const Outcome = @NamedTuple{status::String, numbers::Set{Int}}
+
 """Build a Fallout map from reached source functions."""
 function map_document(
         options::Options, definitions::AbstractVector{Definition}, source_files::AbstractVector{<:AbstractString},
-        outcomes::AbstractDict{<:AbstractString, Tuple{String, Set{Int}}}, everything::AbstractSet{<:AbstractString},
+        outcomes::AbstractDict{<:AbstractString, Outcome}, everything::AbstractSet{<:AbstractString},
     )::Dict{String, Any}
     every_source = Set(number for (number, definition) in enumerate(definitions) if definition.source)
     offsets = source_offsets(definitions)
     testsets = Dict{String, Any}()
-    for (name, (status, numbers)) in outcomes
+    for (name, outcome) in outcomes
         testsets[name] = Dict{String, Any}(
-            "status" => status,
+            "status" => outcome.status,
             "ms" => 0,
-            "functions" => function_positions(definitions, offsets, name in everything ? every_source : numbers),
+            "functions" => function_positions(definitions, offsets, name in everything ? every_source : outcome.numbers),
         )
     end
     return Dict{String, Any}(
@@ -574,19 +577,19 @@ function build(options::Options)::Nothing
         merge!(results, walk.results)
         merge!(failures, walk.failures)
     end
-    outcomes = Dict{String, Tuple{String, Set{Int}}}()
+    outcomes = Dict{String, Outcome}()
     everything = Set{String}()
     unresolved = Set{String}()
     unmapped = Set{String}()
     for source in preparation.sources
-        status, previous = get(outcomes, source.name, ("ok", Set{Int}()))
+        previous = get(outcomes, source.name, (; status = "ok", numbers = Set{Int}()))
         if !haskey(results, source.key)
             # One body of a repeated name that did not compile leaves the name's reach unknown.
-            outcomes[source.name] = ("no-coverage", previous)
+            outcomes[source.name] = (; status = "no-coverage", previous.numbers)
             continue
         end
         reached = results[source.key]
-        outcomes[source.name] = (status, union(previous, reached.positions))
+        outcomes[source.name] = (; previous.status, numbers = union(previous.numbers, reached.positions))
         if reached.everything
             everything = union(everything, Set{String}([source.name]))
         end
