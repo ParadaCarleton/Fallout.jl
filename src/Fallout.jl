@@ -430,7 +430,10 @@ slashed(path::AbstractString)::String = replace(path, Base.Filesystem.path_separ
 Whether `path` lies in directory `dir`, both relative to the root and `/`-separated. The root
 itself is `.` or, as the folder of a file in it, empty.
 """
-within(path::AbstractString, dir::AbstractString)::Bool = dir in ("", ".") || startswith(path, string(dir, "/"))
+within(path::AbstractString, dir::AbstractString)::Bool = dir in ("", ".", path) || startswith(path, string(dir, "/"))
+
+"The directories among `sources`: a map can also cover single files, the scripts that a run loaded."
+source_directories(sources::AbstractVector{<:AbstractString})::Vector{String} = String[source for source in sources if !endswith(source, ".jl")]
 
 "A path option in the form git reports paths: normalized, `/`-separated, no trailing `/` (`./test/` is `test`)."
 path_option(path::AbstractString)::String = String(rstrip(slashed(normpath(path)), '/'))
@@ -1316,7 +1319,8 @@ function environment_digest(
         sources::AbstractVector{<:AbstractString},
         project::AbstractString,
     )::String
-    folders = sort(unique(normpath.(vcat([".", String(project), "test"], [dirname(String(dir)) for dir in sources], String[sources...]))))
+    directories = source_directories(sources)
+    folders = sort(unique(normpath.(vcat([".", String(project), "test"], dirname.(directories), directories))))
     context = SHA.SHA256_CTX()
     for folder in folders
         directory = joinpath(root, folder)
@@ -1350,7 +1354,7 @@ function dependency_file(
     folders = Set(
         vcat(
             [""],
-            [dirname(dir) for dir in sources],
+            dirname.(source_directories(sources)),
             [project == "." ? "" : rstrip(project, '/')],
         )
     )
@@ -1489,8 +1493,8 @@ function change_set(
     ]
     files = String[]
     if isempty(full)
-        # A comment counts too: a test can read the file's text.
-        outside = [change.path for (change, class) in zip(changes, classes) if class != :source]
+        # A comment counts too: a test can read the file's text. So a script that the map covers stays here.
+        outside = [change.path for (change, class) in zip(changes, classes) if class != :source || change.path in map.sources]
         files = collect(keys(naming_files(new_snapshot, map.sources, outside)))
     end
     return ChangeSet(changes, classes, deltas, old_snapshot, new_snapshot, new_tests, files, full)

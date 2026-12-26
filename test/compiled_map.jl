@@ -123,6 +123,9 @@ __init__() = (count_up!(); nothing)
 end
 only_in_helper() = 1
 only_through_setup() = 1
+module Backend
+decode() = 1
+end
 default_handler() = 8
 const HANDLERS = Dict{Symbol, Function}()
 HANDLERS[:default] = default_handler
@@ -228,6 +231,9 @@ end
 @testitem "helper file" begin
     Base.invokelatest(Main.run_case)
 end
+@testitem "inner module" begin
+    Base.invokelatest(Base.inferencebarrier(CompiledFixture.Backend.decode))
+end
 @testitem "sorted" begin
     CompiledFixture.sort_rows()
 end
@@ -325,6 +331,7 @@ end
     @test issubset(["from_rules()", "make_rule()"], reach("loaded"))
     @test issubset(["from_table(x)", "stored(x)"], reach("table"))
     @test "only_through_setup()" in reach("setup by name") && !("only_through_setup()" in reach("setup"))
+    @test "decode()" in reach("inner module") && !("decode()" in reach("table"))
     # The helper file holds no test item, and its call leaves no edge.
     @test "only_in_helper()" in reach("helper file") && !("only_in_helper()" in reach("table"))
     @test !("eager()" in reach("plain"))
@@ -383,6 +390,15 @@ end
     @test names_in(select_testsets(root, map, map.commit, "")) == ["failed", "repeated", "task"]
     write_file(root, "src/CompiledFixture.jl", replace(source, "overloaded(x::String) = 2" => "overloaded(x::String) = 5"))
     @test names_in(select_testsets(root, map, map.commit, "")) == ["both", "failed", "repeated"]
+    write_file(root, "src/CompiledFixture.jl", source)
+    @test map.sources == ["src", "test/helpers.jl"]
+    write_file(root, "test/helpers.jl", "run_case() = CompiledFixture.only_in_helper() + 1\n")
+    @test names_in(select_testsets(root, map, map.commit, "")) == ["failed", "helper file", "repeated"]
+    write_file(root, "test/helpers.jl", "run_case() = CompiledFixture.only_in_helper()\n")
+    # A map that covers a script has the environment of its directories alone.
+    write_file(root, "scripts/Project.toml", "")
+    @test Fallout.environment_digest(root, ["src", "scripts/a.jl"], ".") == Fallout.environment_digest(root, ["src"], ".")
+    rm(joinpath(root, "scripts"); recursive = true)
     # Only a precompile workload runs this macro and this function.
     for edit in ("only_precompiled() = 1" => "only_precompiled() = 2", ":(only_precompiled())" => ":(only_precompiled(); 1)")
         write_file(root, "src/CompiledFixture.jl", replace(source, edit))

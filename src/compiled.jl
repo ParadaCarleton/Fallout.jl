@@ -356,25 +356,28 @@ function callable_names(@nospecialize(type::Any))::Vector{Core.TypeName}
     return names
 end
 
+"""A tracked method and the type of its callable."""
+const IndexedMethod = @NamedTuple{callable::Any, method::Method}
+
 """
 The tracked methods by the name of their callable's type. `general` holds those whose callable has
 no single name (`(f::F)(x) where F`). One index costs one visit of Julia's method table; a search
 of the table for each callable costs a visit each. `callable` keeps the answers of `is_callable`.
 """
 struct MethodIndex
-    named::IdDict{Core.TypeName, Vector{Pair{Any, Method}}}
-    general::Vector{Pair{Any, Method}}
+    named::IdDict{Core.TypeName, Vector{IndexedMethod}}
+    general::Vector{IndexedMethod}
     callable::IdDict{Any, Bool}
 end
 
 function MethodIndex(code::Code)::MethodIndex
-    index = MethodIndex(IdDict{Core.TypeName, Vector{Pair{Any, Method}}}(), Pair{Any, Method}[], IdDict{Any, Bool}())
+    index = MethodIndex(IdDict{Core.TypeName, Vector{IndexedMethod}}(), IndexedMethod[], IdDict{Any, Bool}())
     Base.visit(Core.methodtable) do method::Method
         if definition_number(code, method) != 0
             callable = called_type(method.sig)
             names = callable_names(callable)
-            place = isempty(names) ? index.general : get!(Vector{Pair{Any, Method}}, index.named, first(names))
-            push!(place, callable => method)
+            place = isempty(names) ? index.general : get!(Vector{IndexedMethod}, index.named, first(names))
+            push!(place, (; callable, method))
         end
         return nothing
     end
@@ -385,7 +388,7 @@ end
 function methods_of(index::MethodIndex, @nospecialize(type::Any))::Vector{Method}
     lists = [index.general]
     append!(lists, [index.named[name] for name in callable_names(type) if haskey(index.named, name)])
-    return Method[method for listed in lists for (callable, method) in listed if typeintersect(callable, type) !== Union{}]
+    return Method[method for listed in lists for (; callable, method) in listed if typeintersect(callable, type) !== Union{}]
 end
 
 """
@@ -428,17 +431,45 @@ end
 """
     mentions(method, code)
 
-The callable types that the source of `method` names. `Package.name` lowers to a quoted name, so a
-quoted name counts when the package, `Main` or a shared setup defines it. A name assigned as a module loads stands for the
+The callable types that the source of `method` names. `Package.Inner.name` lowers to lookups in a
+module (`looked_up`). Any other quoted name counts when the package defines it. A name assigned as a module loads stands for the
 callables that its assignment names (`load_mentions!`).
 """
 function mentions(method::Method, code::Code)::Base.IdSet{Any}
     found = Base.IdSet{Any}()
     if isdefined(method, :source) && method.source !== nothing
-        foreach(part -> mention!(found, code, part), Base.uncompressed_ir(method).code)
+        modules = Dict{Int, Module}()
+        for (position, part) in enumerate(Base.uncompressed_ir(method).code)
+            mention!(found, code, part)
+            name = looked_up(modules, part)
+            if name !== nothing
+                mention!(found, code, name)
+                named = resolved(name.mod, name.name)
+                if named isa Module
+                    modules[position] = named
+                end
+            end
+        end
     end
     return found
 end
+
+"""
+    looked_up(modules, part)
+
+The global that a statement of lowered code reads: `name`, or `name` of a module (`getproperty`).
+`modules` holds the modules that earlier statements read, by their positions.
+"""
+looked_up(::AbstractDict{Int, Module}, part::GlobalRef)::GlobalRef = part
+function looked_up(modules::AbstractDict{Int, Module}, part::Expr)::Union{GlobalRef, Nothing}
+    if part.head == :call && length(part.args) == 3 && resolved(Base, first(part.args)) === getproperty && last(part.args) isa QuoteNode
+        owner, name = part.args[2], last(part.args).value
+        home = owner isa Core.SSAValue ? get(modules, owner.id, nothing) : resolved(Main, owner)
+        return home isa Module && name isa Symbol ? GlobalRef(home, name) : nothing
+    end
+    return nothing
+end
+looked_up(::AbstractDict{Int, Module}, @nospecialize(::Any))::Nothing = nothing
 
 """Add the callable types that `part` of a method's lowered code names to `found`."""
 function mention!(found::Base.IdSet{Any}, code::Code, part::Expr)::Nothing
@@ -527,7 +558,7 @@ function load_mentions!(found::Base.IdSet{Any}, code::Code, first_binding::@Name
 end
 function mention!(found::Base.IdSet{Any}, code::Code, part::QuoteNode)::Nothing
     if part.value isa Symbol
-        return foreach(home -> mention!(found, code, GlobalRef(home, part.value)), Iterators.flatten(((code.package, Main), code.setups)))
+        return mention!(found, code, GlobalRef(code.package, part.value))
     elseif part.value isa Expr
         return foreach(home -> called!(found, code, home, part.value, false), code.homes)
     end
@@ -786,6 +817,7 @@ and `select` picks it after every Julia edit.
 `package` is the loaded package under test, and `setups` are the modules of the shared test
 setups. `world` is `Base.get_world_counter()` as the run started: a later item can replace a
 method that an earlier one called. The other keywords are those of `fallout build`. A relative `map_path` starts at `root`.
+The map also covers the scripts and test helpers that the run loaded (`script_files`).
 The tree must match `commit`, and the process must have loaded this tree's code.
 
 A testset's `names` are those that select it when a change touches them: the names of the
@@ -806,15 +838,15 @@ function build(
     Fallout.require_committed(root, revision, layout, runner, sources, project)
     snapshot = Fallout.Snapshot(String(root), "")
     located = Fallout.test_items(snapshot, layout)
+    test_files = unique(entry.path for entry in located)
+    append!(sources, setdiff(script_files(snapshot), Fallout.snapshot_source_files(snapshot, sources), test_files))
     names = [entry.item.name for entry in located if entry.item.kind == :testset]
     unknown = setdiff(keys(bodies), names)
     if !isempty(unknown)
         error("no testset in ", tests, " is called ", join(sort!(collect(unknown)), ", "))
     end
     source_files = Fallout.snapshot_source_files(snapshot, sources)
-    test_files = unique(entry.path for entry in located)
-    scripts = setdiff(script_files(snapshot), source_files, test_files)
-    files = vcat(source_files, setdiff(test_files, source_files), scripts)
+    files = union(source_files, test_files)
     parsed = Dict(path => Fallout.items_at(snapshot, path, true) for path in files)
     definitions = collect(
         StaticMap.Definition,
@@ -833,7 +865,7 @@ function build(
         end
         starts[name] = (; instance, setups = used[name])
     end
-    items = vcat(located, [Fallout.Located(path, item) for path in vcat(source_files, scripts) for item in parsed[path]])
+    items = vcat(located, [Fallout.Located(path, item) for path in source_files for item in parsed[path]])
     code = Code(package, setups, items, StaticMap.placements_of(root, definitions), world)
     graph = CodeGraph(collect(Start, values(starts)), code)
     walks = Dict(name => Threads.@spawn(reached(graph, start.instance)) for (name, start) in starts)
