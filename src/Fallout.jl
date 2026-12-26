@@ -1391,6 +1391,7 @@ Select the map's testsets affected by the change from revision `base` to `target
 working tree when `target` is empty). Rules, in the order they appear in the reasons:
 
   * full suite: a `Project.toml` or `Manifest.toml` changed, an `__init__`, or (unless the tests are an entry file) the runner
+    or a script that the runner names
   * runs changed code: the testset executed a line of a function whose body changed
   * dispatch: a function's signatures were added, removed or edited, so any testset that ran
     any method of that name may now dispatch differently
@@ -1495,7 +1496,14 @@ function change_set(
     if isempty(full)
         # A comment counts too: a test can read the file's text. So a script that the map covers stays here.
         outside = [change.path for (change, class) in zip(changes, classes) if class != :source || change.path in map.scripts]
-        files = collect(keys(naming_files(new_snapshot, map.sources, outside)))
+        named = naming_files(new_snapshot, map.sources, outside)
+        files = collect(keys(named))
+        if map.layout.kind != :entry
+            # A file that the runner includes can hold only constants, which leave no trace in a map.
+            others = [change.path for (change, class) in zip(changes, classes) if class == :other]
+            included = sort!(collect(intersect(others, get(named, map.runner, Set{String}()))))
+            append!(full, string.(included, " changed: the runner names it"))
+        end
     end
     return ChangeSet(changes, classes, deltas, old_snapshot, new_snapshot, new_tests, files, full)
 end
@@ -1590,8 +1598,10 @@ end
 
 "The `.jl` files of a snapshot that a map covers: those of its directories `sources`, and those of its `scripts` that exist there."
 function covered_files(snapshot::Snapshot, sources::AbstractVector{<:AbstractString}, scripts::AbstractVector{<:AbstractString})::Vector{String}
-    present = isempty(scripts) ? String[] : intersect(scripts, snapshot_source_files(snapshot, ["."]))
-    return vcat(snapshot_source_files(snapshot, sources), present)
+    if isempty(scripts)
+        return snapshot_source_files(snapshot, sources)
+    end
+    return filter(path -> path in scripts || any(dir -> within(path, dir), sources), snapshot_source_files(snapshot, ["."]))
 end
 
 """

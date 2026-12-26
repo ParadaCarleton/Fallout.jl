@@ -160,6 +160,7 @@ end
 
 const COMPILED_ITEMS = """
 @testsetup module Shared
+include(joinpath(@__DIR__, "bounds.jl"))
 using CompiledFixture
 through_setup() = CompiledFixture.plain(3)
 hidden_in_setup() = CompiledFixture.only_through_setup()
@@ -197,6 +198,9 @@ end
 end
 @testitem "setup by name" setup = [Shared] begin
     Base.invokelatest(Shared.hidden_in_setup)
+end
+@testitem "setup bound" setup = [Shared] begin
+    Shared.BOUND
 end
 @testitem "loaded" begin
     CompiledFixture.from_rules()
@@ -306,6 +310,9 @@ end
     write_file(root, "src/CompiledFixture.jl", COMPILED_PACKAGE)
     write_file(root, "test/items.jl", COMPILED_ITEMS)
     write_file(root, "test/helpers.jl", HELPERS)
+    write_file(root, "test/runtests.jl", "include(\"limits.jl\")\n")
+    write_file(root, "test/limits.jl", "const LIMIT = 10\n")
+    write_file(root, "test/bounds.jl", "const BOUND = 10\n")
     write_file(root, "test/rows.csv", "1,2")
     write_file(root, "data/mode.txt", "fast")
     write_file(root, ".gitignore", "maps/\n")
@@ -427,6 +434,13 @@ end
     @test_throws "only a process that has run the suite" Fallout.refresh_map(root, map.commit; map = "maps/map.toml")
     write_file(root, "data/mode.txt", "fast")
     write_file(root, "test/helpers.jl", HELPERS)
+    # No method leads to a file of constants: the setup or the runner that includes it names it.
+    write_file(root, "test/bounds.jl", "const BOUND = 11\n")
+    @test issubset(["setup", "setup bound", "setup by name"], names_in(select_testsets(root, map, map.commit, "")))
+    write_file(root, "test/bounds.jl", "const BOUND = 10\n")
+    write_file(root, "test/limits.jl", "const LIMIT = 11\n")
+    @test select_testsets(root, map, map.commit, "").full == ["test/limits.jl changed: the runner names it"]
+    write_file(root, "test/limits.jl", "const LIMIT = 10\n")
     # The testset names the script, which names the data.
     write_file(root, "test/rows.csv", "3,4")
     @test "reads rows" in names_in(select_testsets(root, map, map.commit, ""))
@@ -437,7 +451,7 @@ end
         @test names_in(select_testsets(root, map, map.commit, "")) == ["failed", "repeated"]
     end
     write_file(root, "src/CompiledFixture.jl", replace(source, "nested_seed!() = (DEFAULTS[] += 1)" => "nested_seed!() = (DEFAULTS[] += 2)"))
-    @test names_in(select_testsets(root, map, map.commit, "")) == ["failed", "repeated", "setup", "setup by name"]
+    @test names_in(select_testsets(root, map, map.commit, "")) == ["failed", "repeated", "setup", "setup bound", "setup by name"]
     write_file(root, "src/CompiledFixture.jl", replace(source, "left.rank < right.rank" => "left.rank <= right.rank"))
     order_edit = names_in(select_testsets(root, map, map.commit, ""))
     @test "sorted" in order_edit && !("plain" in order_edit)
