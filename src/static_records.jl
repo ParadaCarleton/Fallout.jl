@@ -307,7 +307,11 @@ function place(placements::Placements, method::Method)::Int
     if !haskey(placements.files, file)
         return 0
     end
-    places = placements.files[file]
+    return place_at(placements.files[file], line)
+end
+
+"""The `Definition` number of the function that holds `line` of a file; -1 when none does."""
+function place_at(places::FilePlaces, line::Int)::Int
     index = searchsortedlast(places.firsts, line)
     if index == 0 || places.lasts[index] < line
         return -1

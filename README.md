@@ -146,6 +146,32 @@ commits since. A static map built by another walker or Julia is rebuilt at its o
 recorded options. Both builds run in a temporary checkout of the commit, so uncommitted edits
 neither block them nor reach the map; an untracked Manifest is copied in.
 
+## Maps from compiled code
+
+A process that has just run the suite holds the compiled code of every testset, with the
+edges that Julia keeps to invalidate it. `CompiledMap.build` walks those edges and writes the
+same map, so a suite that runs in one warm process needs no coverage run:
+
+```julia
+Fallout.CompiledMap.build(root, "test-impact-map.toml", bodies;
+    package = MyPackage, setups, milliseconds, tests = "test", sources = ["src"],
+    runner = "test/runtests.jl", project = "test", commit)
+```
+
+`bodies` holds the function without arguments that ran each testset, by name, and `milliseconds`
+its time. `setups` are the modules of the shared test setups. Leave out a testset that failed: `select` then picks it after every Julia edit.
+
+- A call that Julia looks up as it runs leaves no edge. The walk follows each function in a
+  compiled signature, and each function that a source names without an edge to it.
+- It enters a method through its callable's type only once the code reached so far names every
+  function type in the method's signature.
+- Code at the top level of a file runs as its module loads. A source that names a constant
+  reaches the functions named where the constant is assigned, and a testset that names a shared
+  setup reaches those named in the setup's own code.
+- A function that no reached source names, for instance one read from a file, can be missed. Run
+  the whole suite at intervals, and compare its failures with the selection.
+- With Revise, build the map after the run and before the next edit.
+
 ## Select
 
 `select` diffs the map's commit against the working tree (untracked files included) or

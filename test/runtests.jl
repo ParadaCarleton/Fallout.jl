@@ -1217,3 +1217,4 @@ end
 
 include("static_map.jl")
 include("static_integration.jl")
+include("compiled_map.jl")

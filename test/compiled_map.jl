@@ -1,0 +1,186 @@
+const COMPILED_PACKAGE = """
+module CompiledFixture
+struct Point
+    x::Int
+    Point(x) = new(x)
+end
+plain(x) = x + 1
+@noinline nested(x) = plain(x) * 2
+keyed(x; scale = 2) = x * scale
+stored(x) = x - 1
+task_body() = 7
+in_task() = fetch(Threads.@spawn task_body())
+apply(f, x) = f(x)
+struct Adder <: Function
+    by::Int
+end
+(adder::Adder)(x) = x + adder.by
+const TABLE = Function[stored]
+from_table(x) = (TABLE[1])(x)
+callback(x) = 2x
+make_rule() = [2.0]
+const RULE = make_rule()
+const RULES = (RULE, 1)
+from_rules() = RULES[2]
+eager() = 5
+run_all(xs, f::F) where {F} = map(f, xs)
+quoted() = getfield(@__MODULE__, :callback)(2)
+unused(x) = x
+macro made(name)
+    return esc(:(\$name() = 3))
+end
+@made generated
+end
+"""
+
+const COMPILED_ITEMS = """
+@testsetup module Shared
+using CompiledFixture
+through_setup() = CompiledFixture.plain(3)
+const READY = CompiledFixture.eager()
+end
+@testitem "plain" begin
+    CompiledFixture.nested(1)
+end
+@testitem "keyed" begin
+    CompiledFixture.keyed(1; scale = 3)
+end
+@testitem "task" begin
+    CompiledFixture.in_task()
+end
+@testitem "stored" begin
+    CompiledFixture.apply(Base.inferencebarrier(CompiledFixture.stored), 2)
+end
+@testitem "callable" begin
+    CompiledFixture.apply(Base.inferencebarrier(CompiledFixture.Adder(1)), 2)
+end
+@testitem "closure" begin
+    CompiledFixture.run_all([1], x -> CompiledFixture.callback(x))
+end
+@testitem "point" begin
+    CompiledFixture.Point(Base.inferencebarrier(1))
+end
+@testitem "setup" setup = [Shared] begin
+    Shared.through_setup()
+end
+@testitem "loaded" begin
+    CompiledFixture.from_rules()
+end
+@testitem "table" begin
+    CompiledFixture.from_table(Base.inferencebarrier(2))
+end
+@testitem "made" begin
+    CompiledFixture.generated()
+end
+@testitem "failed" begin
+    error()
+end
+"""
+
+"Every test item of a file as a function in a module of its own, with the file's shared setups in `Main`."
+function item_bodies(path::AbstractString)::Dict{String, Function}
+    bodies = Dict{String, Function}()
+    for call in filter(Base.Fix2(Meta.isexpr, :macrocall), Meta.parseall(read(path, String); filename = path).args)
+        if first(call.args) == Symbol("@testsetup")
+            Core.eval(Main, last(call.args))
+        else
+            home = Module(:Item)
+            Core.eval(home, :(using CompiledFixture))
+            Core.eval(home, :(using Main: Shared))
+            Core.eval(home, Expr(:function, :(body()), last(call.args)))
+            bodies[call.args[3]] = Base.invokelatest(getglobal, home, :body)
+        end
+    end
+    return bodies
+end
+
+@testset "a map from the code that a run of the suite compiled" begin
+    root = mktempdir()
+    git_run(root, "init", "-q")
+    write_file(root, "Project.toml", "name = \"CompiledFixture\"\nuuid = \"f0000000-0000-4000-8000-000000000003\"\n")
+    write_file(root, "src/CompiledFixture.jl", COMPILED_PACKAGE)
+    write_file(root, "test/items.jl", COMPILED_ITEMS)
+    write_file(root, ".gitignore", "maps/\n")
+    git_run(root, "add", "-A")
+    git_run(root, "commit", "-q", "-m", "base")
+    pushfirst!(LOAD_PATH, root)
+    package = Base.require(Base.PkgId(Base.UUID("f0000000-0000-4000-8000-000000000003"), "CompiledFixture"))
+    bodies = Base.invokelatest(item_bodies, joinpath(root, "test/items.jl"))
+    popfirst!(LOAD_PATH)
+    delete!(bodies, "failed")
+    options = (;
+        package, setups = [Base.invokelatest(getglobal, Main, :Shared)], milliseconds = Dict("plain" => 5), tests = "test", sources = ["src"], runner = "test/runtests.jl",
+        project = ".", commit = String(strip(git_run(root, "rev-parse", "HEAD"))),
+    )
+    map_path = joinpath(root, "maps", "map.toml")
+    build(chosen) = Base.invokelatest(Fallout.CompiledMap.build, root, map_path, chosen; options...)
+    @test_throws "has not run" build(bodies)
+    foreach(Base.invokelatest, values(bodies))
+    @test_throws "no testset in test is called absent" build(Dict("absent" => bodies["plain"]))
+    build(bodies)
+
+    map = read_map(map_path)
+    reach(name) = get(map.testsets[name].functions, "src/CompiledFixture.jl", Set{String}())
+    @test reach("plain") == Set(["plain(x)", "nested(x)"])
+    @test map.testsets["plain"].ms == 5
+    @test "keyed(x;scale=2)" in reach("keyed")
+    @test issubset(["in_task()", "task_body()"], reach("task"))
+    @test issubset(["apply(f,x)", "stored(x)"], reach("stored"))
+    @test "(adder::Adder)(x)" in reach("callable")
+    @test !("(adder::Adder)(x)" in reach("stored"))
+    @test issubset(["run_all(xs,f::F)where{F}", "callback(x)"], reach("closure"))
+    @test issubset(["plain(x)", "eager()"], reach("setup"))
+    @test issubset(["from_rules()", "make_rule()"], reach("loaded"))
+    @test issubset(["from_table(x)", "stored(x)"], reach("table"))
+    @test !("eager()" in reach("plain"))
+    @test isempty(reach("made"))
+    @test map.testsets["failed"].status == "no-coverage"
+    @test !any("unused(x)" in reach(name) for name in keys(map.testsets))
+
+    source = read(joinpath(root, "src/CompiledFixture.jl"), String)
+    write_file(root, "src/CompiledFixture.jl", replace(source, "task_body() = 7" => "task_body() = 8"))
+    @test names_in(select_testsets(root, map, map.commit, "")) == ["failed", "task"]
+    @test_throws "differs from commit" build(bodies)
+    @test_throws "only a process that has run the suite" Fallout.refresh_map(root, map.commit; map = "maps/map.toml")
+end
+
+@testset "a compiled method is found in its tracked file" begin
+    root = realpath(mktempdir())
+    write_file(root, "pkg/src/a.jl", "f(x) = x\n")
+    definition = Fallout.StaticMap.Definition("pkg/src/a.jl", "f(x)", 1, 1, true, "")
+    placements = Fallout.StaticMap.placements_of(root, [definition])
+    code = Fallout.CompiledMap.Code(Fallout, Module[], Fallout.Located[], placements)
+    tracked_file = Fallout.CompiledMap.tracked_file
+    @test tracked_file(code, joinpath(root, "pkg/src/a.jl")) == "pkg/src/a.jl"
+    # An image names the checkout that it was built from.
+    @test tracked_file(code, "/elsewhere/pkg/src/a.jl") == "pkg/src/a.jl"
+    @test tracked_file(code, "/elsewhere/other/src/a.jl") == ""
+    @test Fallout.CompiledMap.in_code(code, Main)
+    @test !Fallout.CompiledMap.in_code(code, Base)
+
+    # A line that Revise moved comes from CodeTracking.
+    tracker = Module(:Tracker)
+    Core.eval(tracker, :(whereis(method::Method) = ("moved.jl", 12)))
+    method = only(methods(Fallout.ranges_text))
+    @test Base.invokelatest(Fallout.CompiledMap.method_place, tracker, method) == ("moved.jl", 12)
+    @test last(Fallout.CompiledMap.method_place(nothing, method)) == method.line
+end
+
+@testset "callable types are read from every form a signature takes" begin
+    CompiledMap = Fallout.CompiledMap
+    @test CompiledMap.free_type(Type{Vector{Int}}) == Type{<:Array}
+    @test CompiledMap.free_type(Type{T} where {T}) == Type{T} where {T}
+    @test CompiledMap.free_type(typeof(sin)) == typeof(sin)
+    @test CompiledMap.free_type(Union{Int, String}) == Union{Int, String}
+    @test CompiledMap.free_type(F where {F <: AbstractString}) == AbstractString
+    @test CompiledMap.constructor_type(Integer) == Type{Integer}
+    @test isempty(CompiledMap.callable_names(F where {F}))
+    @test first(CompiledMap.callable_names(Type{Int})) === Int.name
+    seen = Base.IdSet{Any}()
+    CompiledMap.inner_types!(seen, Tuple{Union{Int, Vector{Symbol}}, Vararg{Float64}})
+    @test issubset([Int, Vector{Symbol}, Symbol, Float64], seen)
+    found = Base.IdSet{Any}()
+    code = CompiledMap.Code(Fallout, Module[], Fallout.Located[], Fallout.StaticMap.placements_of(pwd(), Fallout.StaticMap.Definition[]))
+    foreach(part -> CompiledMap.mention!(found, code, part), (QuoteNode(:git), QuoteNode(sin), Core.GotoIfNot(GlobalRef(Base, :cos), 1), Core.ReturnNode(GlobalRef(Core, :Int)), Core.ReturnNode(), GlobalRef(Core, :isa), GlobalRef(Fallout, :absent), 1))
+    @test found == Base.IdSet{Any}([typeof(Fallout.git), typeof(sin), typeof(cos), Type{<:Int}])
+end

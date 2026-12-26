@@ -256,35 +256,37 @@ function source_module(options::Options, test_module::Module)::Module
     return Base.require(Main, name)::Module
 end
 
+"""Each source file's function headers, in file order: the map's `definitions`."""
+function definition_headers(definitions::AbstractVector{Definition}, source_files::AbstractVector{String})::Dict{String, Any}
+    return Dict{String, Any}(file => String[definition.header for definition in definitions if definition.source && definition.file == file] for file in source_files)
+end
+
+"""The source functions among the definitions `numbers`, as a testset's `functions` in the map: positions in each file's headers."""
+function function_positions(definitions::AbstractVector{Definition}, numbers::AbstractSet{Int})::Dict{String, Any}
+    by_file = Dict{String, Vector{Int}}()
+    for number in numbers
+        if definitions[number].source
+            push!(get!(Vector{Int}, by_file, definitions[number].file), number)
+        end
+    end
+    return Dict{String, Any}(
+        file => TIA.ranges_text(reached .- findfirst(definition -> definition.source && definition.file == file, definitions) .+ 1)
+            for (file, reached) in by_file
+    )
+end
+
 """Build a Fallout map from reached source functions."""
 function map_document(
         options::Options, definitions::AbstractVector{Definition}, source_files::AbstractVector{String},
         outcomes::AbstractDict{String, Tuple{String, Set{Int}}}, everything::AbstractSet{String},
     )::Dict{String, Any}
-    source_numbers = [number for (number, definition) in enumerate(definitions) if definition.source]
-    file_start = Dict{String, Int}()
-    for number in source_numbers
-        get!(file_start, definitions[number].file, number)
-    end
-    headers = Dict{String, Any}(file => String[definition.header for definition in definitions if definition.source && definition.file == file] for file in source_files)
+    every_source = Set(number for (number, definition) in enumerate(definitions) if definition.source)
     testsets = Dict{String, Any}()
     for (name, (status, numbers)) in outcomes
-        reached = if name in everything
-            Set(source_numbers)
-        else
-            numbers
-        end
-        by_file = Dict{String, Vector{Int}}()
-        for number in reached
-            definition = definitions[number]
-            if definition.source
-                by_file[definition.file] = vcat(get(by_file, definition.file, Int[]), number - file_start[definition.file] + 1)
-            end
-        end
         testsets[name] = Dict{String, Any}(
             "status" => status,
             "ms" => 0,
-            "functions" => Dict{String, Any}(file => TIA.ranges_text(indexes) for (file, indexes) in by_file),
+            "functions" => function_positions(definitions, name in everything ? every_source : numbers),
         )
     end
     return Dict{String, Any}(
@@ -304,7 +306,7 @@ function map_document(
             "builder_fingerprint" => builder_fingerprint(),
             "environment" => Fallout.environment_digest(options.root, options.sources, options.project),
         ),
-        "definitions" => headers,
+        "definitions" => definition_headers(definitions, source_files),
         "testsets" => testsets,
     )
 end

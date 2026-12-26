@@ -25,7 +25,7 @@ using Base.JuliaSyntax: @K_str
 
 export main, unit, unit_cache, UnitCache
 public EditSelector, select_edit, select_testsets, testset_names, affected_testsets, read_map,
-    refresh_map, runner_arguments, retest_pattern, Selection, CoverageMap
+    refresh_map, runner_arguments, retest_pattern, Selection, CoverageMap, CompiledMap
 
 # ---------------------------------------------------------------------------------------
 # Items: the top-level definitions of a Julia file
@@ -2634,6 +2634,9 @@ function refresh_map(
             !environment_changed && !builder_changed
         return String[]
     end
+    if haskey(meta, "compiled")
+        error("only a process that has run the suite can rebuild ", map_path, " (`CompiledMap.build`)")
+    end
     if haskey(meta, "static")
         StaticMap.build_at_commit(root, commit, map_path, StaticMap.rebuild_options(root, meta))
         return sort(collect(keys(read_map(map_path).testsets)))
@@ -2805,6 +2808,7 @@ end
 const DEFAULT_MAP = "test-impact-map.toml"
 
 include("static.jl")
+include("compiled.jl")
 
 function option_values(
         args::AbstractVector{<:AbstractString},
