@@ -37,6 +37,8 @@ read_deep() = DEEP
 end
 const OUTER = Rules.make_deep()
 read_outer() = OUTER
+helper() = 6
+uses_helper() = helper()
 const STATE = Ref(0)
 initialize!() = (STATE[] = 1)
 __init__() = (initialize!(); nothing)
@@ -122,6 +124,9 @@ end
 @testitem "named module" begin
     CompiledFixture.read_outer()
 end
+@testitem "replaced" begin
+    CompiledFixture.uses_helper()
+end
 @testitem "registered" begin
     CompiledFixture.dispatch()
 end
@@ -178,11 +183,13 @@ end
     delete!(bodies, "failed")
     options = (;
         package, setups = [Base.invokelatest(getglobal, Main, :Shared)], milliseconds = Dict("plain" => 5), tests = "test", sources = ["./src"], runner = "test/runtests.jl",
-        project = ".", commit = "HEAD",
+        project = ".", commit = "HEAD", world = Base.get_world_counter(),
     )
     build(chosen::AbstractDict{<:AbstractString, <:Function})::Nothing = Base.invokelatest(Fallout.CompiledMap.build, root, "maps/map.toml", chosen; options...)
     @test_throws "has not run" build(bodies)
     foreach(Base.invokelatest, values(bodies))
+    # Replace a method after the body that calls it: its old edges must count.
+    Core.eval(package, :(helper() = 7))
     @test_throws "no testset in test is called absent" build(Dict("absent" => bodies["plain"]))
     build(bodies)
 
@@ -209,6 +216,7 @@ end
     @test "make_deep()" in reach("named module")
     @test "default_handler()" in reach("registered")
     @test !("default_handler()" in reach("table"))
+    @test "helper()" in reach("replaced")
     @test "choose_handler()" in reach("chosen")
     # Both modules have a `prepare` and a `DEFAULT`; only one calls the first to make the second.
     @test !("prepare()" in reach("left"))
@@ -249,7 +257,7 @@ end
     definition = Fallout.StaticMap.Definition("pkg/src/a.jl", "f(x)", 1, 1, true, "")
     placements = Fallout.StaticMap.placements_of(root, [definition])
     items = [Fallout.Located("pkg/src/a.jl", item) for item in Fallout.source_items("f(x) = x\n", "pkg/src/a.jl")]
-    code = Fallout.CompiledMap.Code(Fallout, Module[], items, placements)
+    code = Fallout.CompiledMap.Code(Fallout, Module[], items, placements, Base.get_world_counter())
     tracked_file = Fallout.CompiledMap.tracked_file
     @test tracked_file(code, joinpath(root, "pkg/src/a.jl")) == "pkg/src/a.jl"
     # An image names the checkout that it was built from.
@@ -275,7 +283,7 @@ end
     CompiledMap.inner_types!(seen, Tuple{Union{Int, Vector{Symbol}}, Vararg{Float64}})
     @test issubset([Int, Vector{Symbol}, Symbol, Float64], seen)
     found = Base.IdSet{Any}()
-    code = CompiledMap.Code(Fallout, Module[], Fallout.Located[], Fallout.StaticMap.placements_of(pwd(), Fallout.StaticMap.Definition[]))
+    code = CompiledMap.Code(Fallout, Module[], Fallout.Located[], Fallout.StaticMap.placements_of(pwd(), Fallout.StaticMap.Definition[]), Base.get_world_counter())
     foreach(part -> CompiledMap.mention!(found, code, part), (QuoteNode(:git), QuoteNode(sin), Core.GotoIfNot(GlobalRef(Base, :cos), 1), Core.ReturnNode(GlobalRef(Core, :Int)), Core.ReturnNode(), GlobalRef(Core, :isa), GlobalRef(Fallout, :absent), 1))
     # A type stands for its constructors and for calls of its values.
     @test found == Base.IdSet{Any}([typeof(Fallout.git), typeof(sin), typeof(cos), Int, Type{<:Int}])

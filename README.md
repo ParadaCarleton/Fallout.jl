@@ -154,12 +154,13 @@ same map, so a suite that runs in one warm process needs no coverage run:
 
 ```julia
 Fallout.CompiledMap.build(root, "test-impact-map.toml", bodies;
-    package = MyPackage, setups, milliseconds, tests = "test", sources = ["src"],
+    package = MyPackage, setups, milliseconds, world, tests = "test", sources = ["src"],
     runner = "test/runtests.jl", project = "test", commit)
 ```
 
 `bodies` holds the function without arguments that ran each testset, by name, and `milliseconds`
-its time. `setups` are the modules of the shared test setups. Leave out a testset that failed: `select` then picks it after every Julia edit.
+its time. `setups` are the modules of the shared test setups, and `world` is
+`Base.get_world_counter()` as the run started. Leave out a testset that failed: `select` then picks it after every Julia edit.
 
 - A call that Julia looks up as it runs leaves no edge. The walk follows each function in a
   compiled signature, and each function that a reached source names.

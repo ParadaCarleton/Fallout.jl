@@ -29,6 +29,9 @@ The modules of the tests, and of the scripts that they include, count too (`in_c
 `loaded` holds, for each name, the statements at the top level of a file that assign or fill
 it (`load_items`). They run as their module loads, which leaves no edge.
 
+`world` is the world age at which the run started. Code that a later item made invalid still
+ran, so its edges count.
+
 `items` are the parsed items of the tracked files, and `files` the numbers of each file's items.
 `found` keeps where each method is written (`definition_number`).
 """
@@ -42,17 +45,18 @@ struct Code
     placements::StaticMap.Placements
     tracker::Union{Nothing, Module}
     found::IdDict{Method, Int}
+    world::UInt
 end
 
 function Code(
         package::Module, setups::AbstractVector{Module}, items::AbstractVector{Fallout.Located},
-        placements::StaticMap.Placements,
+        placements::StaticMap.Placements, world::UInt,
     )::Code
     files = Dict{String, Vector{Int}}()
     for (number, located) in enumerate(items)
         push!(get!(Vector{Int}, files, located.path), number)
     end
-    return Code(package, package_modules(package), setups, load_items(items), items, files, placements, get(Base.loaded_modules, CODE_TRACKING, nothing), IdDict{Method, Int}())
+    return Code(package, package_modules(package), setups, load_items(items), items, files, placements, get(Base.loaded_modules, CODE_TRACKING, nothing), IdDict{Method, Int}(), world)
 end
 
 """
@@ -561,8 +565,7 @@ function connect!(graph::CodeGraph, queue::Vector{Any}, node::Node, instance::Co
             end
         end
     end
-    # Only code that is valid now counts.
-    append!(node.edges, [node_number!(graph, queue, target) for target in Fallout.compiled_callees(instance, Base.get_world_counter())])
+    append!(node.edges, [node_number!(graph, queue, target) for target in Fallout.compiled_callees(instance, code.world)])
     if in_code(code, method.module)
         link!(graph, queue, node, mentions(method, code), index)
     end
@@ -616,7 +619,7 @@ end
 # ---------------------------------------------------------------------------------------
 
 """
-    build(root, map_path, bodies; package, setups, milliseconds, tests, sources, runner, project, commit)
+    build(root, map_path, bodies; package, setups, milliseconds, world, tests, sources, runner, project, commit)
 
 Write the map of a suite that this process has run. `bodies` holds, for each testset by name, the
 function without arguments that ran it, and `milliseconds` how long it took. Leave out a testset
@@ -624,7 +627,8 @@ that failed or did not run: its reach is unknown, so the map gives it the status
 and `select` picks it after every Julia edit.
 
 `package` is the loaded package under test, and `setups` are the modules of the shared test
-setups. The other keywords are those of `fallout build`. A relative `map_path` starts at `root`.
+setups. `world` is `Base.get_world_counter()` as the run started: a later item can replace a
+method that an earlier one called. The other keywords are those of `fallout build`. A relative `map_path` starts at `root`.
 The tree must match `commit`, and the process must have loaded this tree's code.
 
 A testset's `names` are those that select it when a change touches them: the names of the
@@ -632,7 +636,7 @@ statements (a macro call, a struct) that wrote a method it reaches.
 """
 function build(
         root::AbstractString, map_path::AbstractString, bodies::AbstractDict{<:AbstractString, <:Function};
-        package::Module, setups::AbstractVector{Module}, milliseconds::AbstractDict{<:AbstractString, <:Integer}, tests::AbstractString,
+        package::Module, setups::AbstractVector{Module}, milliseconds::AbstractDict{<:AbstractString, <:Integer}, world::UInt, tests::AbstractString,
         sources::AbstractVector{<:AbstractString}, runner::AbstractString, project::AbstractString,
         commit::AbstractString,
     )::Nothing
@@ -668,7 +672,7 @@ function build(
     items = vcat(located, [Fallout.Located(path, item) for path in source_files for item in parsed[path]])
     setup_names = Set(String.(nameof.(setups)))
     used = Dict(entry.item.name => Symbol.(collect(intersect(entry.item.mentions, setup_names))) for entry in located if entry.item.kind == :testset)
-    code = Code(package, setups, items, StaticMap.placements_of(root, definitions))
+    code = Code(package, setups, items, StaticMap.placements_of(root, definitions), world)
     graph = CodeGraph([start => used[name] for (name, start) in starts], code)
     walks = Dict(name => Threads.@spawn(reached(graph, start)) for (name, start) in starts)
     offsets = StaticMap.source_offsets(definitions)
