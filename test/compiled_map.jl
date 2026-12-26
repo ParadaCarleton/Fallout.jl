@@ -50,6 +50,11 @@ deeper(x) = x
 other_box(x) = deeper(x)
 this_box(x) = x
 by_box(workers) = workers > 1000 ? Base.invokelatest(other_box, workers) : this_box(workers)
+struct Tagged{Tag} end
+(tagged::Tagged)(x) = x
+const TAGGED_HERE, TAGGED_ELSEWHERE = Tagged{:here}(), Tagged{:elsewhere}()
+run_tagged(x) = Base.invokelatest(TAGGED_HERE, x)
+skip_tagged(x) = x > 1000 ? Base.invokelatest(TAGGED_ELSEWHERE, x) : x
 macro define_and_run(name)
     return esc(quote
         \$name() = 3
@@ -178,6 +183,12 @@ end
 @testitem "branch" begin
     CompiledFixture.by_box(2)
 end
+@testitem "tagged here" begin
+    CompiledFixture.run_tagged(1)
+end
+@testitem "tagged elsewhere" begin
+    CompiledFixture.skip_tagged(1)
+end
 @testitem "repeated" begin
     CompiledFixture.plain(1)
 end
@@ -279,6 +290,8 @@ end
     @test !("default_handler()" in reach("table"))
     @test "helper()" in reach("replaced")
     @test any(startswith("Base.isless("), reach("sorted"))
+    # Another testset compiled the method, but for another type of the callable.
+    @test all("(tagged::Tagged)(x)" in reach(name) for name in ("tagged here", "tagged elsewhere"))
     @test map.testsets["repeated"].status == "no-coverage"
     # A branch that this machine did not take counts, with what it calls in turn.
     @test isempty(collect(Base.specializations(only(methods(Base.invokelatest(getglobal, package, :other_box))))))

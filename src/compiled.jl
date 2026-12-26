@@ -551,7 +551,7 @@ mention_callable!(::Base.IdSet{Any}, @nospecialize(::Any))::Nothing = nothing
 One node of the graph: a compiled method instance, or a callable type (`callable`).
 
 `edges` are the instances that Julia recorded calls to. A callable type's are the compiled
-tracked methods of it, or the method itself where nothing compiled it.
+tracked methods of it, or the method itself where nothing compiled it for that type.
 
 `links` are the callable types that an instance's signature holds or its source names. A spawned
 task and a stored function leave no edge to their call. Neither does a call that Julia looks up
@@ -643,15 +643,15 @@ end
 
 """
 Give a callable type's node its edges: the compiled instances of the tracked methods that it
-can call. A method without one ran on no testset here, but it can run on another machine, so
-the method itself stands for it.
+can call. A method without one for this type can still run on another machine, so the method
+itself stands for it.
 """
 function connect!(graph::CodeGraph, queue::Vector{Any}, node::Node, @nospecialize(type::Any), ::Code, index::MethodIndex)::Nothing
     for method in methods_of(index, type)
         compiled = false
         for instance in Base.specializations(method)
-            compiled = true
             if typeintersect(called_type(instance.specTypes), type) !== Union{}
+                compiled = true
                 push!(node.edges, node_number!(graph, queue, instance))
             end
         end
@@ -783,9 +783,11 @@ function build(
     )
     setup_names = Set(String.(nameof.(setups)))
     used = Dict(entry.item.name => Symbol.(collect(intersect(entry.item.mentions, setup_names))) for entry in located if entry.item.kind == :testset)
+    counts = Dict{String, Int}()
+    foreach(name -> counts[name] = get(counts, name, 0) + 1, names)
     starts = Dict{String, Start}()
     # `bodies` holds one body of a repeated name, so no testset of that name has a known reach.
-    for (name, body) in Iterators.filter(entry -> count(==(first(entry)), names) == 1, bodies)
+    for (name, body) in Iterators.filter(entry -> counts[first(entry)] == 1, bodies)
         instance = Base.method_instance(body, ())
         if instance === nothing || !isdefined(instance, :cache)
             error("testset ", name, " has not run in this process")
