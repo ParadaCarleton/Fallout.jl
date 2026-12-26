@@ -169,6 +169,7 @@ its time. `setups` are the modules of the shared test setups. Leave out a testse
   reaches the functions named where the constant is assigned or filled
   (`HANDLERS[:default] = handler`). A testset that names a shared setup reaches those named in
   the setup's own code.
+- Every testset reaches what the `__init__` functions of the package and its extensions reach.
 - A function that no reached source names, for instance one read from a file, can be missed. Run
   the whole suite at intervals, and compare its failures with the selection.
 - With Revise, build the map after the run and before the next edit.
