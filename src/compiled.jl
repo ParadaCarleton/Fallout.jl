@@ -66,7 +66,7 @@ A struct, a macro and an import run nothing that a call can miss.
 function load_items(items::AbstractVector{Fallout.Located})::Dict{Symbol, Vector{Fallout.Item}}
     loaded = Dict{Symbol, Vector{Fallout.Item}}()
     for item in Iterators.map(located -> located.item, items)
-        names = if isempty(item.keys) && item.kind in (:binding, :other) && !occursin(r"^\s*(using|import|export|public)\b", item.text)
+        names = if isempty(item.keys) && item.kind in (:binding, :other) && !declaration(item)
             item.mentions
         elseif item.kind == :binding && (isempty(item.name) || in_setup(item))
             item.keys
@@ -91,13 +91,8 @@ function package_modules(package::Module)::Vector{Module}
     return vcat(package, extensions)
 end
 
-"""
-    initializers(code)
-
-The compiled `__init__` functions of the package, its extensions and their inner modules. Each
-ran before every testset.
-"""
-function initializers(code::Code)::Vector{Core.MethodInstance}
+"""The package, its extensions and their inner modules."""
+function inner_modules(code::Code)::Vector{Module}
     modules = copy(code.modules)
     for home in modules, name in names(home; all = true)
         if isdefined(home, name)
@@ -107,9 +102,35 @@ function initializers(code::Code)::Vector{Core.MethodInstance}
             end
         end
     end
-    found = [Base.method_instance(getglobal(home, :__init__), ()) for home in modules if isdefined(home, :__init__)]
-    return Core.MethodInstance[instance for instance in found if instance !== nothing]
+    return modules
 end
+
+"""
+    load_calls(code)
+
+The callable types that a package runs as it loads, before every testset: its `__init__`
+functions, and what its top-level statements name (`register_defaults!()`). A macro call is
+left out, since it mostly defines something.
+"""
+function load_calls(code::Code)::Base.IdSet{Any}
+    found = Base.IdSet{Any}()
+    statements = [located.item for located in code.items if located.item.kind == :other && !startswith(located.item.text, '@') && !declaration(located.item)]
+    for home in inner_modules(code)
+        path = String.(collect(fullname(home)))
+        for item in statements
+            if stands_in(item, path)
+                foreach(name -> mention!(found, code, GlobalRef(home, Symbol(name))), item.mentions)
+            end
+        end
+        if isdefined(home, :__init__)
+            mention_callable!(found, getglobal(home, :__init__))
+        end
+    end
+    return found
+end
+
+"""Whether `item` only declares names: `using`, `import`, `export` or `public`."""
+declaration(item::Fallout.Item)::Bool = occursin(r"^\s*(using|import|export|public)\b", item.text)
 
 """Whether the map follows the code of `candidate`."""
 function in_code(code::Code, candidate::Module)::Bool
@@ -354,12 +375,12 @@ The module that owns the assignment gives each name its meaning. So do the modul
 assignment names (`Rules.make()`).
 """
 function load_mentions!(found::Base.IdSet{Any}, code::Code, home::Module, name::Symbol)::Nothing
-    first_binding = (Base.binding_module(home, name), name)
-    seen, queue = Set{Tuple{Module, Symbol}}([first_binding]), [first_binding]
+    first_binding = (; owner = Base.binding_module(home, name), name)
+    seen, queue = Set([first_binding]), [first_binding]
     while !isempty(queue)
-        owner, assigned = pop!(queue)
-        identifiers = load_identifiers(code, owner, assigned)
-        places = [owner]
+        binding = pop!(queue)
+        identifiers = load_identifiers(code, binding.owner, binding.name)
+        places = [binding.owner]
         for place in places, identifier in Iterators.filter(identifier -> isdefined(place, identifier), identifiers)
             named = getglobal(place, identifier)
             mention_callable!(found, named)
@@ -368,7 +389,7 @@ function load_mentions!(found::Base.IdSet{Any}, code::Code, home::Module, name::
                     push!(places, named)
                 end
             elseif haskey(code.loaded, identifier)
-                next = (Base.binding_module(place, identifier), identifier)
+                next = (; owner = Base.binding_module(place, identifier), name = identifier)
                 if !(next in seen)
                     push!(seen, next)
                     push!(queue, next)
@@ -439,7 +460,13 @@ mutable struct Node
     makes::Vector{Core.TypeName}
 end
 
-"""The compiled code that some method instances reach, with the number of each node."""
+"""The number of the node that leads to what ran before every testset (`load_calls`)."""
+const LOAD_NODE = 1
+
+"""
+The compiled code that some method instances reach, with the number of each node. The node
+`LOAD_NODE` is no code of its own.
+"""
 struct CodeGraph
     numbers::IdDict{Any, Int}
     nodes::Vector{Node}
@@ -455,14 +482,16 @@ function node_number!(graph::CodeGraph, queue::Vector{Any}, @nospecialize(target
 end
 
 """
-    CodeGraph(starts, first_run, code)
+    CodeGraph(starts, code)
 
-The graph of what the instances `starts` reach, and the instances `first_run` that ran before
-them. Each start comes with the names of the shared setups that its testset uses.
+The graph of what the instances `starts` reach, and of what ran before them. Each start comes
+with the names of the shared setups that its testset uses.
 """
-function CodeGraph(starts::AbstractVector{Pair{Core.MethodInstance, Vector{Symbol}}}, first_run::AbstractVector{Core.MethodInstance}, code::Code)::CodeGraph
-    graph, queue, index = CodeGraph(IdDict{Any, Int}(), Node[]), Any[], MethodIndex(code)
-    foreach(instance -> node_number!(graph, queue, instance), vcat(first.(starts), first_run))
+function CodeGraph(starts::AbstractVector{Pair{Core.MethodInstance, Vector{Symbol}}}, code::Code)::CodeGraph
+    before = Node(false, 0, Int[], Int[], Core.TypeName[], Core.TypeName[])
+    graph, queue, index = CodeGraph(IdDict{Any, Int}(), [before]), Any[], MethodIndex(code)
+    link!(graph, queue, graph.nodes[LOAD_NODE], load_calls(code), index)
+    foreach(start -> node_number!(graph, queue, first(start)), starts)
     follow!(graph, queue, code, index)
     for (start, named) in starts
         # The shared setups that a testset names ran as they loaded.
@@ -541,14 +570,14 @@ function connect!(graph::CodeGraph, queue::Vector{Any}, node::Node, instance::Co
 end
 
 """
-    reached(graph, starts)
+    reached(graph, start)
 
-The numbers of the tracked methods that the instances `starts` reach through edges and links
+The numbers of the tracked methods that `start` and the package's load reach through edges and links
 (`definition_number`). A callable type leads to an instance only once the code reached so far
 names every function it `needs`.
 """
-function reached(graph::CodeGraph, starts::AbstractVector{Core.MethodInstance})::Set{Int}
-    queue = unique(graph.numbers[start] for start in starts)
+function reached(graph::CodeGraph, start::Core.MethodInstance)::Set{Int}
+    queue = [LOAD_NODE, graph.numbers[start]]
     seen = falses(length(graph.nodes))
     seen[queue] .= true
     made, waiting = Base.IdSet{Core.TypeName}(), IdDict{Core.TypeName, Vector{Int}}()
@@ -607,6 +636,9 @@ function build(
         sources::AbstractVector{<:AbstractString}, runner::AbstractString, project::AbstractString,
         commit::AbstractString,
     )::Nothing
+    # Git names a file `src/a.jl`, never `./src/a.jl`.
+    tests, runner, project = Fallout.path_option.((tests, runner, project))
+    sources = Fallout.path_option.(sources)
     layout = Fallout.Layout(root; tests, suites = "", suite_pattern = Fallout.DEFAULT_SUITE_PATTERN)
     # A branch or `HEAD` moves; the map must keep naming this tree.
     revision = String(strip(Fallout.git(root, "rev-parse", "--verify", string(commit, "^{commit}"))))
@@ -623,7 +655,7 @@ function build(
     parsed = Dict(path => Fallout.items_at(snapshot, path, true) for path in files)
     definitions = collect(
         StaticMap.Definition,
-        Iterators.flatten((StaticMap.file_inventory(parsed[path], path, path in source_files, String[]).functions for path in files)),
+        Iterators.flatten((StaticMap.function_definitions(parsed[path], path, path in source_files) for path in files)),
     )
     starts = Dict{String, Core.MethodInstance}()
     for (name, body) in bodies
@@ -637,9 +669,8 @@ function build(
     setup_names = Set(String.(nameof.(setups)))
     used = Dict(entry.item.name => Symbol.(collect(intersect(entry.item.mentions, setup_names))) for entry in located if entry.item.kind == :testset)
     code = Code(package, setups, items, StaticMap.placements_of(root, definitions))
-    first_run = initializers(code)
-    graph = CodeGraph([start => used[name] for (name, start) in starts], first_run, code)
-    walks = Dict(name => Threads.@spawn(reached(graph, [start; first_run])) for (name, start) in starts)
+    graph = CodeGraph([start => used[name] for (name, start) in starts], code)
+    walks = Dict(name => Threads.@spawn(reached(graph, start)) for (name, start) in starts)
     offsets = StaticMap.source_offsets(definitions)
     is_source = Set(source_files)
     written = Dict(

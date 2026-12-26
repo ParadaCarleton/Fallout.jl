@@ -857,7 +857,7 @@ function parse_ranges(text::AbstractString)::Vector{UnitRange{Int}}
 end
 
 "The entries at `positions` (as `ranges_text` writes them) of a list in the map: a file's function headers, or its `names`."
-function headers_at(headers::AbstractVector{String}, positions::AbstractString)::Set{String}
+function headers_at(headers::AbstractVector{<:AbstractString}, positions::AbstractString)::Set{String}
     return Set(headers[position] for range in parse_ranges(positions) for position in range)
 end
 

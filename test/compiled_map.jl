@@ -40,6 +40,9 @@ read_outer() = OUTER
 const STATE = Ref(0)
 initialize!() = (STATE[] = 1)
 __init__() = (initialize!(); nothing)
+const DEFAULTS = Ref(0)
+register_defaults!() = (DEFAULTS[] = 1)
+register_defaults!()
 module Started
 const COUNT = Ref(0)
 count_up!() = (COUNT[] += 1)
@@ -174,7 +177,7 @@ end
     popfirst!(LOAD_PATH)
     delete!(bodies, "failed")
     options = (;
-        package, setups = [Base.invokelatest(getglobal, Main, :Shared)], milliseconds = Dict("plain" => 5), tests = "test", sources = ["src"], runner = "test/runtests.jl",
+        package, setups = [Base.invokelatest(getglobal, Main, :Shared)], milliseconds = Dict("plain" => 5), tests = "test", sources = ["./src"], runner = "test/runtests.jl",
         project = ".", commit = "HEAD",
     )
     build(chosen::AbstractDict{<:AbstractString, <:Function})::Nothing = Base.invokelatest(Fallout.CompiledMap.build, root, "maps/map.toml", chosen; options...)
@@ -186,8 +189,8 @@ end
     # A relative path starts at the root, as `select` reads it.
     map = read_map(joinpath(root, "maps", "map.toml"))
     reach(name::AbstractString)::Set{String} = get(map.testsets[name].functions, "src/CompiledFixture.jl", Set{String}())
-    # Every testset runs after the initializers of the package and of its inner modules.
-    first_run = Set(["__init__()", "initialize!()", "count_up!()"])
+    # Every testset runs after what the package and its inner modules run as they load.
+    first_run = Set(["__init__()", "initialize!()", "count_up!()", "register_defaults!()"])
     @test all(issubset(first_run, reach(name)) for (name, coverage) in map.testsets if coverage.status == "ok")
     @test setdiff(reach("plain"), first_run) == Set(["plain(x)", "nested(x)"])
     @test map.testsets["plain"].ms == 5

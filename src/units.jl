@@ -271,15 +271,6 @@ edge_targets(edge::Union{Core.CodeInstance, Core.ABIOverride})::Vector{Core.Meth
 edge_targets(edge::Core.MethodInstance)::Vector{Core.MethodInstance} = [edge]
 edge_targets(edge::Any)::Vector{Core.MethodInstance} = Core.MethodInstance[]
 
-"`code` and the compiled versions chained after it."
-function code_chain(code::Core.CodeInstance)::Vector{Core.CodeInstance}
-    versions = [code]
-    while isdefined(last(versions), :next)
-        push!(versions, last(versions).next)
-    end
-    return versions
-end
-
 """
     compiled_callees(instance, world)
 
@@ -288,16 +279,15 @@ Julia keeps these edges to invalidate code, so they hold calls that leave no cov
 Versions that were invalid before `world` do not count.
 """
 function compiled_callees(instance::Core.MethodInstance, world::UInt)::Vector{Core.MethodInstance}
-    if !isdefined(instance, :cache)
-        return Core.MethodInstance[]
+    targets = Core.MethodInstance[]
+    code = isdefined(instance, :cache) ? instance.cache : nothing
+    while code !== nothing
+        if code.max_world >= world && isdefined(code, :edges)
+            foreach(edge -> append!(targets, edge_targets(edge)), code.edges)
+        end
+        code = isdefined(code, :next) ? code.next : nothing
     end
-    return [
-        target
-            for code in code_chain(instance.cache)
-            if code.max_world >= world && isdefined(code, :edges)
-            for edge in code.edges
-            for target in edge_targets(edge)
-    ]
+    return targets
 end
 
 "`seen`, `frontier` and every method instance reachable from `frontier` through compiled edges."

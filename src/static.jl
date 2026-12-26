@@ -70,18 +70,21 @@ struct FileInventory
 end
 
 """Whether an item invokes a configured testset macro."""
-extra_testset_item(item::TIA.Item, macros::AbstractVector{String})::Bool = item.kind == :other && any(macro_spec -> occursin(string("@", macro_name(macro_spec)), item.text), macros)
+extra_testset_item(item::TIA.Item, macros::AbstractVector{<:AbstractString})::Bool = item.kind == :other && any(macro_spec -> occursin(string("@", macro_name(macro_spec)), item.text), macros)
+
+"""The functions among the `items` of the tracked file `path`, with their code hashes. `source` tells whether the map covers them."""
+function function_definitions(items::AbstractVector{TIA.Item}, path::AbstractString, source::Bool)::Vector{Definition}
+    return [Definition(String(path), item.header, item.first, item.last, source, ast_hash(item.text)) for item in items if item.kind == :function]
+end
 
 """
 The functions of the tracked file `path` with their code hashes, and its other `items` with the
 identifiers that each mentions. Its testsets are left out. So are its `export` lists, which do
 not change what inference sees.
 """
-function file_inventory(items::AbstractVector{TIA.Item}, path::AbstractString, source::Bool, macros::AbstractVector{String})::FileInventory
-    functions = [item for item in items if item.kind == :function]
-    definitions = [Definition(String(path), item.header, item.first, item.last, source, ast_hash(item.text)) for item in functions]
+function file_inventory(items::AbstractVector{TIA.Item}, path::AbstractString, source::Bool, macros::AbstractVector{<:AbstractString})::FileInventory
     others = [OtherItem(String(path), String(item.name), ast_hash(item.text), other_mentions(item.text)) for item in items if item.kind != :function && item.kind != :testset && !extra_testset_item(item, macros) && !startswith(item.text, "export ")]
-    return FileInventory(String(path), definitions, others)
+    return FileInventory(String(path), function_definitions(items, path, source), others)
 end
 
 """Read a Salsa storage only when its format and environment match."""
@@ -293,8 +296,8 @@ end
 
 """Build a Fallout map from reached source functions."""
 function map_document(
-        options::Options, definitions::AbstractVector{Definition}, source_files::AbstractVector{String},
-        outcomes::AbstractDict{String, Tuple{String, Set{Int}}}, everything::AbstractSet{String},
+        options::Options, definitions::AbstractVector{Definition}, source_files::AbstractVector{<:AbstractString},
+        outcomes::AbstractDict{<:AbstractString, Tuple{String, Set{Int}}}, everything::AbstractSet{<:AbstractString},
     )::Dict{String, Any}
     every_source = Set(number for (number, definition) in enumerate(definitions) if definition.source)
     offsets = source_offsets(definitions)
