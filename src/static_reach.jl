@@ -510,7 +510,7 @@ end
 """
 Find callable values among `types` and callable scope types named by their parameters.
 """
-function callable_seeds(types::AbstractVector{Type}, scope::Scope)::Vector{Type}
+function callable_seeds(types::AbstractVector{<:Type}, scope::Scope)::Vector{Type}
     names = Set{Core.TypeName}()
     for type in types
         scope_type_names!(names, scope.modules, type, 0)
@@ -521,7 +521,7 @@ function callable_seeds(types::AbstractVector{Type}, scope::Scope)::Vector{Type}
 end
 
 """The scope's methods of outside functions (`Scope`'s `outside`) on a scope type that `types` name."""
-function outside_seeds(types::AbstractVector{Type}, scope::Scope)::Vector{Type}
+function outside_seeds(types::AbstractVector{<:Type}, scope::Scope)::Vector{Type}
     names = Set{Core.TypeName}()
     for type in types
         scope_type_names!(names, scope.modules, type, 0)

@@ -27,6 +27,17 @@ Alternatively, with `--suites DIR`, every file under `DIR` whose name matches
 each, and a change to the runner selects every suite. A suite owns the files it includes:
 a code change in one selects the suite, and a testset in one is part of the suite.
 
+A suite of `@testitem`s (TestItems, ReTestItems) works too: pass its directory as `--tests`.
+
+- Every `@testitem` in a `.jl` file of the directory is a testset, known by its name.
+- Each function of a shared setup (`@testsetup module`, `@testmodule`, `@testsnippet`) is a test
+  helper. A change to one selects the test items that use it.
+- The setup's other code runs for every test item that names the setup, so a change to it
+  selects them all.
+- The runner gets one regex that matches the bare names of the selected items, as
+  `ReTestItems.runtests(; name)` takes it. A change to the runner selects every test item.
+- The directory may not overlap a source directory, and a static build needs an entry file.
+
 ## Usage
 
 Install it into an environment of its own, so it never touches the package under test:
@@ -63,7 +74,7 @@ Options (`--root` defaults to the current directory, `--map` to `ROOT/test-impac
 
 | Option | Commands | Meaning |
 | --- | --- | --- |
-| `--tests FILE` | build | Test entry file, searched for testsets and followed through literal `include`s |
+| `--tests PATH` | build | Test entry file, searched for testsets and followed through literal `include`s; or a directory, whose `.jl` files are all searched |
 | `--suites DIR` | build | Treat each matching file under `DIR` as one testset, run by its path (see above) |
 | `--suite-pattern REGEX` | build | File names that are suites under `--suites` (default `^test_.*\.jl$`) |
 | `--source DIR` | build | Source directory to cover; repeatable (default `src`) |
@@ -149,13 +160,14 @@ by a regex for the runner.
 | --- | --- |
 | `Project.toml` / `Manifest*.toml` (root or a source dir) | the full suite |
 | a function's body | testsets that executed a line of it |
+| an `__init__` function, also in a block (`@static if`) | the full suite: it runs when the package loads |
 | a function's signature, or a method added or removed | testsets that executed any method of that name |
 | a struct, abstract/primitive type, const, global, macro, `@enum`, rule macro… | testsets that executed a function mentioning one of its names, or whose own code mentions it. Names spread through definitions that mention them (`const V = Vector{S}`). |
 | a `using` or `import` | as above, for each name it no longer imports. A name it starts importing selects nothing by itself: code that starts using it is a change of its own. |
 | a testset | that testset |
-| a test helper or test constant | testsets that mention it, transitively |
-| a non-`.jl` file under the tests directory | testsets whose code or helpers name the file |
-| any `.jl` file | static-analysis testsets: JET, Aqua, `readdir`/`walkdir`/`pkgdir` scans and `names(mod; all = true)` introspection, and testsets using their helpers. A test name counts as such a helper only if every definition of it reads or analyses code or uses such a helper, and it is not one of Base's names: a struct whose constructor method reports through a scanning helper does not make every testset that builds the struct a static-analysis testset. |
+| a test helper, test constant or shared test setup | testsets that mention it, transitively |
+| any other file (a fixture, a data file, a script) | testsets whose code or helpers name the file, or that executed a function that names it; the full suite when the sources include the file. A script that names a changed file counts as changed too. |
+| any `.jl` file | static-analysis testsets: JET, Aqua, `readdir`/`walkdir`/`pkgdir` scans and `names(mod; all = true)` introspection, and testsets using their helpers. An `include(joinpath(pkgdir(P), "scripts", "a.jl"))` of one named file is no scan. A test name counts as such a helper only if every definition of it reads or analyzes code or uses such a helper, and it is not one of Base's names: a struct whose constructor method reports through a scanning helper does not make every testset that builds the struct a static-analysis testset. |
 
 - Blank lines, comments and docstrings are ignored. A change counts if the code tokens
   change, or if the items around it parse differently: a blank that changes the code
@@ -180,7 +192,7 @@ using Fallout
 selector = Fallout.EditSelector(root; map = "test-impact-map.toml")   # builds an absent map, as `select` does
 selection = Fallout.select_edit(selector, "src/P.jl", edited_text)     # as if src/P.jl held edited_text
 names = Fallout.testset_names(selection)                               # sorted testset names
-arguments = Fallout.runner_arguments(!isempty(selector.map.suites), names)
+arguments = Fallout.runner_arguments(selector.map.layout, names)
 ```
 
 A map describes its commit, so a long session of edits drifts away from it. To keep it
@@ -242,8 +254,9 @@ move line numbers but not headers, so a map stays valid while the code around it
   a loop over `names(M)`) selects too little.
 - Testsets are run by name. A testset with an interpolated name, or one inside a
   loop, cannot be mapped: `build` stops on the first and warns on the second.
-- Code outside the mapped source directories (`scripts/`, `benchmarks/`, registered
-  dependencies) is not covered. A change there selects only the static-analysis testsets.
+- Code outside the mapped source directories (`scripts/`, `benchmarks/`) is not covered. A
+  change there selects by the file's name alone: a path built at run time selects too little.
+- A file's name in a comment counts as a use of the file.
 - A static-analysis testset cannot say which files it reads, so any `.jl` change
   selects all of them, a test-only edit included (JET then runs for a test edit).
 
