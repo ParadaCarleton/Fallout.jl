@@ -1492,13 +1492,8 @@ function change_set(
     if isempty(full)
         # A comment counts too: a test can read the file's text. So a script that the map covers stays here.
         outside = [change.path for (change, class) in zip(changes, classes) if class != :source || change.path in map.scripts]
-        named = naming_files(new_snapshot, map.sources, outside)
-        files = collect(keys(named))
-        if map.layout.kind != :entry
-            # What the runner reads or includes can set a constant or a variable, which leaves no trace in a map.
-            read_by_runner = setdiff(get(named, map.runner, Set{String}()), test_paths)
-            append!(full, string.(sort!(collect(read_by_runner)), " changed: the runner names it"))
-        end
+        files = collect(keys(naming_files(new_snapshot, map.sources, outside)))
+        append!(full, string.(runner_files(new_snapshot, map.runner, map.sources, test_paths, outside), " changed: the runner names it"))
     end
     deltas = Union{Nothing, Delta}[
         isempty(full) && class in (:source, :test) ? file_delta(old_snapshot, new_snapshot, change) : nothing
@@ -1680,23 +1675,25 @@ end
 quoted(name::AbstractString)::String = string("\\Q", replace(name, "\\E" => "\\E\\\\E\\Q"), "\\E")
 
 """
-    naming_files(snapshot, sources, files)
+    naming_files(snapshot, sources, files; ends)
 
 The paths `files`, and each `.jl` file of `snapshot` outside the directories `sources` that
 names one of them. This repeats for the files found: a script that includes or reads a changed
-file changes with it. Each path comes with the ones among `files` that it leads to.
+file changes with it. Each path comes with the ones among `files` that it leads to. The search
+does not go through the paths `ends`.
 """
 function naming_files(
         snapshot::Snapshot,
         sources::AbstractVector{<:AbstractString},
-        files::AbstractVector{<:AbstractString},
+        files::AbstractVector{<:AbstractString};
+        ends::AbstractSet{<:AbstractString} = Set{String}(),
     )::Dict{String, Set{String}}
     known = Dict{String, Set{String}}(file => Set([file]) for file in files)
     fresh = copy(known)
     while !isempty(fresh)
         found = Dict{String, Set{String}}()
         for path in files_holding(snapshot, unique(basename.(keys(fresh))))
-            if any(within(path, dir) for dir in sources)
+            if path in ends || any(within(path, dir) for dir in sources)
                 continue
             end
             text = read_file(snapshot, path)
@@ -1710,6 +1707,19 @@ function naming_files(
         fresh = found
     end
     return known
+end
+
+"""
+Those of `files` that the runner names, itself or through a script other than the test files
+`test_paths`. What a runner reads or includes can set a constant or a variable for every test,
+which leaves no trace in a map.
+"""
+function runner_files(
+        snapshot::Snapshot, runner::AbstractString, sources::AbstractVector{<:AbstractString},
+        test_paths::AbstractSet{<:AbstractString}, files::AbstractVector{<:AbstractString},
+    )::Vector{String}
+    others = filter(path -> path != runner && !(path in test_paths), files)
+    return isempty(others) ? String[] : sort!(collect(get(naming_files(snapshot, sources, others; ends = test_paths), runner, Set{String}())))
 end
 
 "The `.jl` files of `snapshot` that hold any of `texts`."
@@ -2721,7 +2731,7 @@ commit_exists(root::AbstractString, commit::AbstractString)::Bool = success(
 
 The files that a map built at `commit` depends on and that differ in the working tree. These are
 the runner, `.jl` files, environment files and files under the tests directory. A file that the
-sources, the tests, the covered `scripts` or a script they name hold the name of counts too.
+runner, the sources, the tests, the covered `scripts` or a script they name hold the name of counts too.
 """
 function code_changes(
         root::AbstractString,
@@ -2739,11 +2749,12 @@ function code_changes(
         return paths
     end
     snapshot = Snapshot(String(root), "")
+    tests = test_items(snapshot, layout)
     items = vcat(
-        test_items(snapshot, layout),
+        tests,
         [Located(path, item) for path in covered_files(snapshot, sources, scripts) for item in items_at(snapshot, path, true)],
     )
-    named = Set{String}()
+    named = Set(runner_files(snapshot, runner, sources, Set(located.path for located in tests), others))
     for (file, origins) in naming_files(snapshot, sources, others)
         if any(names_file(located.item.text, file) for located in items)
             union!(named, origins)
