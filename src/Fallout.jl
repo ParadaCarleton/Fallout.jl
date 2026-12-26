@@ -25,7 +25,7 @@ using Base.JuliaSyntax: @K_str
 
 export main, unit, unit_cache, UnitCache
 public EditSelector, select_edit, select_testsets, testset_names, affected_testsets, read_map,
-    refresh_map, runner_arguments, retest_pattern, Selection, CoverageMap
+    refresh_map, runner_arguments, retest_pattern, Selection, CoverageMap, CompiledMap
 
 # ---------------------------------------------------------------------------------------
 # Items: the top-level definitions of a Julia file
@@ -798,12 +798,14 @@ end
 """
 One testset's coverage: its status, wall time, and for each source file the signature
 headers of the functions it executed (a function counts as run when any of its lines,
-signature to `end`, ran).
+signature to `end`, ran). `names` are the names of the statements that wrote a method it ran,
+when no function in the source holds that method; only a map of compiled code has them.
 """
 struct TestsetCoverage
     status::String
     ms::Int
     functions::Dict{String, Set{String}}
+    names::Set{String}
 end
 
 """
@@ -814,11 +816,14 @@ file order, and a testset's coverage names functions by their position in that l
 function is known by its file and its signature header without whitespace, so methods
 sharing a name are told apart by their arguments, and an edit elsewhere in the file
 leaves the identity alone.
+`sources` are the source directories. `scripts` are the files outside them that the map covers
+too: the scripts and test helpers that a run loaded (`CompiledMap.build`).
 """
 struct CoverageMap
     commit::String
     layout::Layout
     sources::Vector{String}
+    scripts::Vector{String}
     runner::String
     project::String
     definitions::Dict{String, Vector{String}}
@@ -854,8 +859,8 @@ function parse_ranges(text::AbstractString)::Vector{UnitRange{Int}}
     return [parse(Int, first(pair)):parse(Int, last(pair)) for pair in bounds]
 end
 
-"The headers at `positions` (as `ranges_text` writes them) of a file's function list."
-function headers_at(headers::AbstractVector{String}, positions::AbstractString)::Set{String}
+"The entries at `positions` (as `ranges_text` writes them) of a list in the map: a file's function headers, or its `names`."
+function headers_at(headers::AbstractVector{<:AbstractString}, positions::AbstractString)::Set{String}
     return Set(headers[position] for range in parse_ranges(positions) for position in range)
 end
 
@@ -872,6 +877,7 @@ function read_map(path::AbstractString)::CoverageMap
         String(file) => String[headers...]
             for (file, headers) in document["definitions"]
     )
+    names = String[get(document, "names", String[])...]
     testsets = Dict(
         String(name) => TestsetCoverage(
             entry["status"],
@@ -879,7 +885,8 @@ function read_map(path::AbstractString)::CoverageMap
             Dict(
                 String(file) => headers_at(definitions[file], positions)
                     for (file, positions) in entry["functions"]
-            )
+            ),
+            headers_at(names, get(entry, "names", "")),
         )
             for (name, entry) in document["testsets"]
     )
@@ -889,6 +896,7 @@ function read_map(path::AbstractString)::CoverageMap
         meta["commit"],
         Layout(meta),
         String[meta["sources"]...],
+        String[get(meta, "scripts", String[])...],
         meta["runner"],
         project,
         definitions,
@@ -1383,12 +1391,14 @@ Select the map's testsets affected by the change from revision `base` to `target
 working tree when `target` is empty). Rules, in the order they appear in the reasons:
 
   * full suite: a `Project.toml` or `Manifest.toml` changed, an `__init__`, or (unless the tests are an entry file) the runner
+    or a file outside the sources that the runner names, other than a test file
   * runs changed code: the testset executed a line of a function whose body changed
   * dispatch: a function's signatures were added, removed or edited, so any testset that ran
     any method of that name may now dispatch differently
   * mentions changed definition: a struct, type, const, global, macro or other non-function
     item changed, and the testset executed a function that mentions its name (or a name
-    defined by something that mentions it), or its own code mentions it
+    defined by something that mentions it), or a method that a statement naming it wrote, or
+    its own code mentions it
   * edited testset, new testset, changed test helper
   * names a changed file outside the sources (a fixture, a data file, a script): the testset, a
     helper it mentions, a script it names, or a function it executed holds the file's name
@@ -1463,7 +1473,7 @@ function change_set(
     )
     test_dir = tests_directory(map.layout)
     classes = [
-        path_class(change.path, test_paths, test_dir, map.sources)
+        change.path in map.scripts ? :source : path_class(change.path, test_paths, test_dir, map.sources)
             for change in changes
     ]
     full = full_suite_reasons(changes, map.sources, map.project)
@@ -1478,16 +1488,17 @@ function change_set(
             ],
         )
     end
+    files = String[]
+    if isempty(full)
+        # A comment counts too: a test can read the file's text. So a script that the map covers stays here.
+        outside = [change.path for (change, class) in zip(changes, classes) if class != :source || change.path in map.scripts]
+        files = collect(keys(naming_files(new_snapshot, map.sources, outside)))
+        append!(full, string.(runner_files(new_snapshot, map.runner, map.sources, test_paths, outside), " changed: the runner names it"))
+    end
     deltas = Union{Nothing, Delta}[
         isempty(full) && class in (:source, :test) ? file_delta(old_snapshot, new_snapshot, change) : nothing
             for (change, class) in zip(changes, classes)
     ]
-    files = String[]
-    if isempty(full)
-        # A comment counts too: a test can read the file's text.
-        outside = [change.path for (change, class) in zip(changes, classes) if class != :source]
-        files = collect(keys(naming_files(new_snapshot, map.sources, outside)))
-    end
     return ChangeSet(changes, classes, deltas, old_snapshot, new_snapshot, new_tests, files, full)
 end
 
@@ -1521,7 +1532,7 @@ function selection_context(
         Located, Iterators.flatten(
             (
                 [Located(path, item) for item in items_at(old_snapshot, path, true)]
-                    for path in snapshot_source_files(old_snapshot, map.sources)
+                    for path in covered_files(old_snapshot, map.sources, map.scripts)
             )
         )
     )
@@ -1577,6 +1588,14 @@ function snapshot_source_files(
                 any(within(path, dir) for dir in sources)
         )
     )
+end
+
+"The `.jl` files of a snapshot that a map covers: those of its directories `sources`, and those of its `scripts` that exist there."
+function covered_files(snapshot::Snapshot, sources::AbstractVector{<:AbstractString}, scripts::AbstractVector{<:AbstractString})::Vector{String}
+    if isempty(scripts)
+        return snapshot_source_files(snapshot, sources)
+    end
+    return filter(path -> path in scripts || any(dir -> within(path, dir), sources), snapshot_source_files(snapshot, ["."]))
 end
 
 """
@@ -1656,23 +1675,25 @@ end
 quoted(name::AbstractString)::String = string("\\Q", replace(name, "\\E" => "\\E\\\\E\\Q"), "\\E")
 
 """
-    naming_files(snapshot, sources, files)
+    naming_files(snapshot, sources, files; ends)
 
 The paths `files`, and each `.jl` file of `snapshot` outside the directories `sources` that
 names one of them. This repeats for the files found: a script that includes or reads a changed
-file changes with it. Each path comes with the ones among `files` that it leads to.
+file changes with it. Each path comes with the ones among `files` that it leads to. The search
+does not go through the paths `ends`.
 """
 function naming_files(
         snapshot::Snapshot,
         sources::AbstractVector{<:AbstractString},
-        files::AbstractVector{<:AbstractString},
+        files::AbstractVector{<:AbstractString};
+        ends::AbstractSet{<:AbstractString} = Set{String}(),
     )::Dict{String, Set{String}}
     known = Dict{String, Set{String}}(file => Set([file]) for file in files)
     fresh = copy(known)
     while !isempty(fresh)
         found = Dict{String, Set{String}}()
         for path in files_holding(snapshot, unique(basename.(keys(fresh))))
-            if any(within(path, dir) for dir in sources)
+            if path in ends || any(within(path, dir) for dir in sources)
                 continue
             end
             text = read_file(snapshot, path)
@@ -1686,6 +1707,19 @@ function naming_files(
         fresh = found
     end
     return known
+end
+
+"""
+Those of `files` that the runner names, itself or through a script other than the test files
+`test_paths`. What a runner reads or includes can set a constant or a variable for every test,
+which leaves no trace in a map.
+"""
+function runner_files(
+        snapshot::Snapshot, runner::AbstractString, sources::AbstractVector{<:AbstractString},
+        test_paths::AbstractSet{<:AbstractString}, files::AbstractVector{<:AbstractString},
+    )::Vector{String}
+    others = filter(path -> path != runner && !(path in test_paths), files)
+    return isempty(others) ? String[] : sort!(collect(get(naming_files(snapshot, sources, others; ends = test_paths), runner, Set{String}())))
 end
 
 "The `.jl` files of `snapshot` that hold any of `texts`."
@@ -1881,6 +1915,12 @@ function select_deltas(
         )
     )
 
+    written_reasons = Pair{String, String}[
+        name => "runs a method that a statement naming `" * first(sort!(collect(intersect(coverage.names, source_names)))) * "` wrote"
+            for (name, coverage) in map.testsets
+            if !isdisjoint(coverage.names, source_names)
+    ]
+
     new_testsets = [located for located in new_tests if located.item.kind == :testset]
     edited = [
         item.name => string("edited testset (", describe_item(delta.path, item), ")")
@@ -1987,6 +2027,7 @@ function select_deltas(
         run_reasons,
         dispatch_reasons,
         mention_reasons,
+        written_reasons,
         edited,
         use_reasons,
         fixture_reasons,
@@ -2132,7 +2173,8 @@ testset_names(selector::EditSelector)::Vector{String} = sort(collect(selector.co
     select_edit(selector, path, text)
 
 The selection for the edit that makes source file `path` (relative to the root, `/`-separated)
-hold `text`, everything else as the selector found it. A `text` that does not parse raises an
+hold `text`, everything else as the selector found it. A script outside the source directories
+raises an error, also when the map covers it. A `text` that does not parse raises an
 error, as a file that does not parse stops `select`.
 """
 function select_edit(
@@ -2630,9 +2672,12 @@ function refresh_map(
         environment_digest(root, String[meta["sources"]...], project)
     builder_changed = haskey(meta, "static") &&
         get(meta, "builder_fingerprint", "") != StaticMap.builder_fingerprint()
-    if commit_exists(root, old_commit) && isempty(code_changes(root, old_commit, Layout(meta), meta["runner"], String[meta["sources"]...], project)) &&
+    if commit_exists(root, old_commit) && isempty(code_changes(root, old_commit, Layout(meta), meta["runner"], String[meta["sources"]...], project; scripts = String[get(meta, "scripts", String[])...])) &&
             !environment_changed && !builder_changed
         return String[]
+    end
+    if haskey(meta, "compiled")
+        error("only a process that has run the suite can rebuild ", map_path, " (`CompiledMap.build`)")
     end
     if haskey(meta, "static")
         StaticMap.build_at_commit(root, commit, map_path, StaticMap.rebuild_options(root, meta))
@@ -2686,7 +2731,7 @@ commit_exists(root::AbstractString, commit::AbstractString)::Bool = success(
 
 The files that a map built at `commit` depends on and that differ in the working tree. These are
 the runner, `.jl` files, environment files and files under the tests directory. A file that the
-sources, the tests or a script they name hold the name of counts too.
+runner, the sources, the tests, the covered `scripts` or a script they name hold the name of counts too.
 """
 function code_changes(
         root::AbstractString,
@@ -2694,7 +2739,8 @@ function code_changes(
         layout::Layout,
         runner::AbstractString,
         sources::AbstractVector{<:AbstractString},
-        project::AbstractString,
+        project::AbstractString;
+        scripts::AbstractVector{<:AbstractString} = String[],
     )::Vector{String}
     paths = [change.path for change in file_changes(root, commit, "")]
     known(path::AbstractString)::Bool = path == runner || endswith(path, ".jl") || dependency_file(path, sources, project) || within(path, tests_directory(layout))
@@ -2703,11 +2749,12 @@ function code_changes(
         return paths
     end
     snapshot = Snapshot(String(root), "")
+    tests = test_items(snapshot, layout)
     items = vcat(
-        test_items(snapshot, layout),
-        [Located(path, item) for path in snapshot_source_files(snapshot, sources) for item in items_at(snapshot, path, true)],
+        tests,
+        [Located(path, item) for path in covered_files(snapshot, sources, scripts) for item in items_at(snapshot, path, true)],
     )
-    named = Set{String}()
+    named = Set(runner_files(snapshot, runner, sources, Set(located.path for located in tests), others))
     for (file, origins) in naming_files(snapshot, sources, others)
         if any(names_file(located.item.text, file) for located in items)
             union!(named, origins)
@@ -2723,12 +2770,13 @@ function require_committed(
         layout::Layout,
         runner::AbstractString,
         sources::AbstractVector{<:AbstractString},
-        project::AbstractString,
+        project::AbstractString;
+        scripts::AbstractVector{<:AbstractString} = String[],
     )::Nothing
     if layout.kind == :items && any(within(dir, layout.tests) || within(layout.tests, dir) || dir == layout.tests for dir in sources)
         error("the tests directory ", layout.tests, " overlaps a source directory: a file is a test or a source")
     end
-    uncommitted = code_changes(root, commit, layout, runner, sources, project)
+    uncommitted = code_changes(root, commit, layout, runner, sources, project; scripts)
     if !isempty(uncommitted)
         error(
             "the working tree differs from commit ", commit, " in ", join(uncommitted, ", "),
@@ -2746,6 +2794,11 @@ list the same definitions; a testset mapped twice is an error.
 """
 function merge_maps(out::AbstractString, inputs::AbstractVector{<:AbstractString})::Nothing
     documents = [TOML.parsefile(input) for input in inputs]
+    for (input, document) in zip(inputs, documents)
+        if get(document["meta"], "compiled", false)
+            error(input, " comes from one process that ran the whole suite, so it is no shard to merge")
+        end
+    end
     reference = first(documents)
     for (input, document) in zip(inputs, documents)
         same_meta = all(
@@ -2805,6 +2858,7 @@ end
 const DEFAULT_MAP = "test-impact-map.toml"
 
 include("static.jl")
+include("compiled.jl")
 
 function option_values(
         args::AbstractVector{<:AbstractString},

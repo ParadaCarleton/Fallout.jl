@@ -146,6 +146,38 @@ commits since. A static map built by another walker or Julia is rebuilt at its o
 recorded options. Both builds run in a temporary checkout of the commit, so uncommitted edits
 neither block them nor reach the map; an untracked Manifest is copied in.
 
+## Maps from compiled code
+
+A process that has just run the suite holds the compiled code of every testset, with the
+edges that Julia keeps to invalidate it. `CompiledMap.build` walks those edges and writes the
+same map, so a suite that runs in one warm process needs no coverage run:
+
+```julia
+Fallout.CompiledMap.build(root, "test-impact-map.toml", bodies;
+    package = MyPackage, setups, milliseconds, world, tests = "test", sources = ["src"],
+    runner = "test/runtests.jl", project = "test", commit)
+```
+
+`bodies` holds the function without arguments that ran each testset, by name, and `milliseconds`
+its time. `setups` are the modules of the shared test setups, and `world` is
+`Base.get_world_counter()` as the run started. Leave out a testset that failed: `select` then picks it after every Julia edit.
+
+- A call that Julia looks up as it runs leaves no edge. The walk follows each function in a
+  compiled signature, and each function that a reached source names.
+- It enters a method through its callable's type only once the code reached so far names every
+  function type in the method's signature.
+- Code at the top level of a file runs as its module loads. A source that names a constant
+  reaches the functions named where the constant is assigned or filled
+  (`HANDLERS[:default] = handler`). A testset that names a shared setup reaches those named in
+  the setup's own code.
+- Every testset reaches what the package and its extensions run as they load: the `__init__`
+  functions, and the functions that a top-level statement calls (`register_defaults!()`), also
+  inside a macro such as `@static`. Precompile workloads do not count. An assignment counts here
+  for the calls whose results it discards and for calls of a function named `f!`.
+- A function that no reached source names, for instance one read from a file, can be missed. Run
+  the whole suite at intervals, and compare its failures with the selection.
+- With Revise, build the map after the run and before the next edit.
+
 ## Select
 
 `select` diffs the map's commit against the working tree (untracked files included) or
@@ -162,7 +194,7 @@ by a regex for the runner.
 | a function's body | testsets that executed a line of it |
 | an `__init__` function, also in a block (`@static if`) | the full suite: it runs when the package loads |
 | a function's signature, or a method added or removed | testsets that executed any method of that name |
-| a struct, abstract/primitive type, const, global, macro, `@enum`, rule macro… | testsets that executed a function mentioning one of its names, or whose own code mentions it. Names spread through definitions that mention them (`const V = Vector{S}`). |
+| a struct, abstract/primitive type, const, global, macro, `@enum`, rule macro… | testsets that executed a function mentioning one of its names, or a method that a macro or a statement of that name wrote, or whose own code mentions it. Names spread through definitions that mention them (`const V = Vector{S}`). |
 | a `using` or `import` | as above, for each name it no longer imports. A name it starts importing selects nothing by itself: code that starts using it is a change of its own. |
 | a testset | that testset |
 | a test helper, test constant or shared test setup | testsets that mention it, transitively |
@@ -254,7 +286,8 @@ move line numbers but not headers, so a map stays valid while the code around it
   a loop over `names(M)`) selects too little.
 - Testsets are run by name. A testset with an interpolated name, or one inside a
   loop, cannot be mapped: `build` stops on the first and warns on the second.
-- Code outside the mapped source directories (`scripts/`, `benchmarks/`) is not covered. A
+- Code outside the mapped source directories (`scripts/`, `benchmarks/`) is not covered, except
+  that `CompiledMap.build` also covers the scripts and test helpers that its run loaded. A
   change there selects by the file's name alone: a path built at run time selects too little.
 - A file's name in a comment counts as a use of the file.
 - A static-analysis testset cannot say which files it reads, so any `.jl` change
