@@ -594,6 +594,16 @@ function suite_fixture(root::AbstractString)::String
     return commit
 end
 
+@testset "the options of a build tell where the testsets are" begin
+    root = mktempdir()
+    write_file(root, "test/items/a_tests.jl", "")
+    described(tests::String, suites::String)::Tuple{Symbol, String} =
+        (layout = Fallout.Layout(root; tests, suites, suite_pattern = "_tests"); (layout.kind, Fallout.tests_directory(layout)))
+    @test described("test/runtests.jl", "") == (:entry, "test")
+    @test described("test/items", "") == (:items, "test/items")
+    @test described("test/runtests.jl", "test/suites") == (:suites, "test/suites")
+end
+
 @testset "suite files are testsets, run by path" begin
     root = mktempdir()
     suite_fixture(root)
