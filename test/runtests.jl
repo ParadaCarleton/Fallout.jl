@@ -123,6 +123,15 @@ names_in(selection::Fallout.Selection)::Vector{String} = sort(
     )
 )
 
+"The text `command` prints to standard output when run through `Fallout.main`."
+function printed(command::AbstractVector{<:AbstractString})::String
+    path, io = mktemp()
+    # fatou-ignore discouraged-function: this is the `redirect_stdout(f, io)` form, with a named `f`
+    redirect_stdout(Fallout.main ∘ Returns(command), io)
+    close(io)
+    return read(path, String)
+end
+
 @testset "selector" begin
     root = mktempdir()
     fixture(root)
@@ -656,15 +665,15 @@ end
     @test !scans("include(joinpath(dirname(dirname(pathof(P))), \"a.jl\"))")
     @test scans("read(joinpath(pkgdir(P), \"src\", \"P.jl\"), String)")
     @test scans("include(joinpath(pkgdir(P), \"a.jl\")); pkgdir(P)")
+    @test scans("include(joinpath(pkgdir(P), \"a.jl\")); names(P; all = true)")
     @test scans("include(joinpath(pkgdir(P), \"\$name.jl\"))")
     @test scans("include(joinpath(pkgdir(P), \"a.jl\")); readdir(\".\")")
 end
 
-"The names that `selected_after` selects in the repository `root`."
-struct SelectedIn <: Function
-    root::String
+"The names that `selected_after` selects."
+function selected_names(root::AbstractString, path::AbstractString, old::AbstractString, new::AbstractString)::Vector{String}
+    return names_in(selected_after(root, path, old, new))
 end
-(selected::SelectedIn)(path::String, old::String, new::String)::Vector{String} = names_in(selected_after(selected.root, path, old, new))
 
 """
 A repository whose suite is a directory of `@testitem`s, with a source that reads a data file
@@ -680,8 +689,8 @@ function test_item_fixture(root::AbstractString)::Nothing
     write_file(root, "scripts/inner.jl", "inner() = 1\n")
     write_file(root, "scripts/outer.jl", "include(\"inner.jl\")\n")
     write_file(root, "test/runtests.jl", "run_items() = nothing\n")
-    write_file(root, "test/syntax.jl", "f( = 1\n")
-    write_file(root, "test/setups.jl", "@testsetup module Shared\nusing Test\nvalue() = 1\nother() = 1\nend\n@testmodule Lent begin\nlent() = 1\nend\n@testsnippet Snippet begin\nsnippet = 1\nend\n")
+    write_file(root, "test/syntax.jl", "f( = 1 # no @testitem\n")
+    write_file(root, "test/setups.jl", "@testsetup module Shared\nusing Test\nvalue() = 1\nother() = 1\nconst READY = true\nend\n@testmodule Lent begin\nlent() = 1\nend\n@testsnippet Snippet begin\nsnippet = 1\nend\n")
     write_file(
         root,
         "test/a_tests.jl",
@@ -751,17 +760,18 @@ end
     root = mktempdir()
     test_item_fixture(root)
     every = ["f", "labels", "lent", "package script", "rows", "script", "shared", "snippet", "syntax"]
-    selected = SelectedIn(root)
 
-    @test selected("src/P.jl", "x + 1", "x + 2") == ["f"]
-    @test selected("test/runtests.jl", "nothing", "missing") == every
-    @test selected("test/a_tests.jl", "P.f(1) == 2", "P.f(2) == 3") == ["f"]
-    @test selected("test/a_tests.jl", "P.f(1) == 2", "P.f(1) == 2 # note") == String[]
-    @test selected("test/setups.jl", "value() = 1", "value() = 2") == ["shared"]
-    @test selected("test/setups.jl", "other() = 1", "other() = 2") == String[]
-    @test selected("test/setups.jl", "using Test", "import Test") == ["shared"]
-    @test selected("test/setups.jl", "lent() = 1", "lent() = 2") == ["lent"]
-    @test selected("test/setups.jl", "snippet = 1", "snippet = 2") == ["snippet"]
+    @test selected_names(root, "src/P.jl", "x + 1", "x + 2") == ["f"]
+    @test selected_names(root, "test/runtests.jl", "nothing", "missing") == every
+    @test selected_names(root, "test/a_tests.jl", "P.f(1) == 2", "P.f(2) == 3") == ["f"]
+    @test selected_names(root, "test/a_tests.jl", "P.f(1) == 2", "P.f(1) == 2 # note") == String[]
+    @test selected_names(root, "test/setups.jl", "value() = 1", "value() = 2") == ["shared"]
+    @test selected_names(root, "test/setups.jl", "other() = 1", "other() = 2") == String[]
+    @test selected_names(root, "test/setups.jl", "using Test", "import Test") == ["shared"]
+    @test selected_names(root, "test/setups.jl", "READY = true", "READY = false") == ["shared"]
+    @test selected_names(root, "test/setups.jl", "module Shared", "module Renamed") == ["shared"]
+    @test selected_names(root, "test/setups.jl", "lent() = 1", "lent() = 2") == ["lent"]
+    @test selected_names(root, "test/setups.jl", "snippet = 1", "snippet = 2") == ["snippet"]
 
     write_file(root, "test/new_tests.jl", "@testitem \"new\" begin\nend\n")
     map = read_map(joinpath(root, "map.toml"))
@@ -788,37 +798,41 @@ end
 @testset "a changed file selects the tests whose code names it" begin
     root = mktempdir()
     test_item_fixture(root)
-    selected = SelectedIn(root)
 
-    @test selected("data/rows.csv", "1", "2") == ["rows"]
-    @test selected("data/labels.csv", "a", "b") == ["labels"]
-    @test selected("data/unread.csv", "1", "2") == String[]
-    @test selected("scripts/outer.jl", "include", "Base.include") == ["package script", "script"]
+    @test selected_names(root, "data/rows.csv", "1", "2") == ["rows"]
+    @test selected_names(root, "data/labels.csv", "a", "b") == ["labels"]
+    @test selected_names(root, "data/unread.csv", "1", "2") == String[]
+    @test selected_names(root, "scripts/outer.jl", "include", "Base.include") == ["package script", "script"]
     # The test names `outer.jl`, which names `inner.jl`.
-    @test selected("scripts/inner.jl", "inner() = 1", "inner() = 2") == ["package script", "script"]
-    @test selected("scripts/inner.jl", "inner() = 1", "inner() = 1 # note") == String[]
+    @test selected_names(root, "scripts/inner.jl", "inner() = 1", "inner() = 2") == ["package script", "script"]
+    @test selected_names(root, "scripts/inner.jl", "inner() = 1", "inner() = 1 # note") == ["package script", "script"]
 
     # A file that does not parse is data to the test that reads it.
-    @test selected("test/syntax.jl", "f( = 1", "f( = 2") == ["syntax"]
+    @test selected_names(root, "test/syntax.jl", "f( = 1", "f( = 2") == ["syntax"]
     # The package loads what its sources include.
-    write_file(root, "src/P.jl", read(joinpath(root, "src/P.jl"), String) * "include(\"../scripts/loaded.jl\")\n")
+    write_file(root, "src/P.jl", read(joinpath(root, "src/P.jl"), String) * "Base.include(@__MODULE__, \"../scripts/loaded.jl\")\n")
     write_file(root, "scripts/loaded.jl", "loaded() = 1\n")
     git_run(root, "add", "-A")
     git_run(root, "commit", "-q", "-m", "loaded")
     commit = strip(git_run(root, "rev-parse", "HEAD"))
     map_text = read(joinpath(root, "map.toml"), String)
     write_file(root, "map.toml", replace(map_text, r"commit = \"\w+\"" => "commit = \"$commit\""))
-    @test length(selected("scripts/loaded.jl", "loaded() = 1", "loaded() = 2")) == 9
+    @test length(selected_names(root, "scripts/loaded.jl", "loaded() = 1", "loaded() = 2")) == 9
 
     # A build or a refresh sees the same files.
     layout, sources = read_map(joinpath(root, "map.toml")).layout, ["src"]
-    @test isempty(Fallout.code_changes(root, commit, layout, sources, "."))
+    @test isempty(Fallout.code_changes(root, commit, layout, "tools/run", sources, "."))
     write_file(root, "data/unread.csv", "2\n")
-    @test isempty(Fallout.code_changes(root, commit, layout, sources, "."))
+    @test isempty(Fallout.code_changes(root, commit, layout, "tools/run", sources, "."))
     write_file(root, "data/rows.csv", "2\n")
-    @test Fallout.code_changes(root, commit, layout, sources, ".") == ["data/rows.csv"]
-    @test_throws "differs from commit" Fallout.require_committed(root, commit, layout, sources, ".")
+    @test Fallout.code_changes(root, commit, layout, "tools/run", sources, ".") == ["data/rows.csv"]
+    @test_throws "differs from commit" Fallout.require_committed(root, commit, layout, "tools/run", sources, ".")
     git_run(root, "checkout", "-q", "data")
+    write_file(root, "tools/run", "")
+    @test Fallout.code_changes(root, commit, layout, "tools/run", sources, ".") == ["tools/run"]
+    rm(joinpath(root, "tools/run"))
+    whole = Fallout.Layout(:items, ".", "", "")
+    @test_throws "holds a source directory" Fallout.require_committed(root, commit, whole, "tools/run", sources, ".")
     git_run(root, "config", "grep.patternType", "absent")
     @test_throws "git grep failed" Fallout.naming_files(Fallout.Snapshot(root, ""), sources, ["data/rows.csv"])
     git_run(root, "config", "--unset", "grep.patternType")
@@ -841,6 +855,10 @@ end
     @test names_file("read(\"a.csv\")", "a.csv")
     @test !names_file("read(\"archive/a.csv\")", "data/a.csv")
     @test !names_file("read(\"data.csv\")", "data/a.csv")
+    @test names_file("read(\"/home/data/a.csv\")", "data/a.csv")
+    @test names_file("read(\"my data/a.csv\")", "my data/a.csv")
+    @test !names_file("read(\"archive/nested/a.csv\")", "data/nested/a.csv")
+    @test !names_file("read(\"data/a.csv.bak\")", "data/a.csv")
     @test !names_file("read(\"aa.csv\")", "data/a.csv")
 end
 
@@ -862,19 +880,19 @@ end
     write_file(root, "src/P.jl", PACKAGE)
     write_file(root, "test/runtests.jl", ITEM_RUNNER)
     write_file(root, "test/a_tests.jl", "@testitem \"f\" begin\n    @test P.f(1) == 2\nend\n")
-    write_file(root, "test/sub/b_tests.jl", "@testitem \"f and g\" begin\n    @test P.g(P.f(1)) == 4\nend\n")
+    write_file(root, "test/sub/b_tests.jl", "@testitem \"f and \\\\Export\" begin\n    @test P.g(P.f(1)) == 4\nend\n")
     git_run(root, "add", "-A")
     git_run(root, "commit", "-q", "-m", "base")
     Fallout.main(["build", "--root", root, "--tests", "test", "--map", "map.toml", "--jobs", "2"])
     map = read_map(joinpath(root, "map.toml"))
     @test map.layout.kind == :items
     @test map.testsets["f"].functions == Dict("src/P.jl" => Set(["f(x)"]))
-    @test map.testsets["f and g"].functions == Dict("src/P.jl" => Set(["f(x)", "g(x::Int)"]))
+    @test map.testsets["f and \\Export"].functions == Dict("src/P.jl" => Set(["f(x)", "g(x::Int)"]))
     static_options = Fallout.StaticMap.parse_options(["--root", root, "--tests", "test", "--commit", map.commit])
     @test_throws "needs a test entry file" Fallout.StaticMap.layout(static_options)
     write_file(root, "src/P.jl", replace(PACKAGE, "return 2x" => "return x + x"))
     chosen = printed(["run", "--root", root, "--map", "map.toml"])
-    @test occursin("ran f and g", chosen)
+    @test occursin("ran f and \\Export", chosen)
     @test !occursin("ran f\n", chosen)
 end
 
@@ -965,15 +983,6 @@ for expression in (part for file in FILES for part in Meta.parseall(read(joinpat
     Core.eval(Main, expression)
 end
 """
-
-"The text `command` prints to standard output when run through `Fallout.main`."
-function printed(command::AbstractVector{<:AbstractString})::String
-    path, io = mktemp()
-    # fatou-ignore discouraged-function: this is the `redirect_stdout(f, io)` form, with a named `f`
-    redirect_stdout(Fallout.main ∘ Returns(command), io)
-    close(io)
-    return read(path, String)
-end
 
 @testset "build, merge, select and run a real repository" begin
     root = mktempdir()
@@ -1110,7 +1119,7 @@ end
     write_file(root, "Manifest.toml", "# an ignored environment\n")
     same = snapshot_commit(root)
     built_map = read_map(joinpath(root, "built.toml"))
-    @test isempty(Fallout.code_changes(root, snapshot, built_map.layout, built_map.sources, built_map.project))
+    @test isempty(Fallout.code_changes(root, snapshot, built_map.layout, built_map.runner, built_map.sources, built_map.project))
     @test Fallout.refresh_map(root, same; map = "built.toml", jobs = 4) == sort(collect(keys(before.testsets)))
     @test isempty(Fallout.refresh_map(root, same; map = "built.toml"))
 end
