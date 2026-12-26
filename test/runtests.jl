@@ -776,6 +776,11 @@ end
     @test selected_names(root, "test/setups.jl", "lent() = 1", "lent() = 2") == ["lent"]
     @test selected_names(root, "test/setups.jl", "snippet = 1", "snippet = 2") == ["snippet"]
 
+    # Two items on one line are two items.
+    pair = "@testitem \"first\" begin; 1; end; @testitem \"second\" begin; 2; end\n"
+    delta = Fallout.items_delta("t.jl", Fallout.source_items(pair, "t.jl"), Fallout.source_items(replace(pair, "2" => "3"), "t.jl"), [Fallout.Hunk(1, 1, 1, 1, [chomp(pair)], [chomp(replace(pair, "2" => "3"))])])
+    @test [item.name for item in delta.new_hit] == ["first", "second"]
+
     write_file(root, "test/new_tests.jl", "@testitem \"new\" begin\nend\n")
     map = read_map(joinpath(root, "map.toml"))
     @test names_in(select_testsets(root, map, map.commit, "")) == ["new"]
@@ -860,15 +865,31 @@ end
         root = mktempdir()
         test_item_fixture(root)
         write_file(root, "scripts/inner.jl", analysis * "\n")
-        write_file(root, "test/helper_tests.jl", "@testsetup module Runs\nrun_script() = include(\"../scripts/outer.jl\")\nend\n@testitem \"helper\" setup = [Runs] begin\n    Runs.run_script()\nend\n")
+        write_file(root, "test/helper_tests.jl", """
+            @testsetup module Runs
+            run_script() = include("../scripts/outer.jl")
+            inspect(::Int) = include("../scripts/outer.jl")
+            inspect(::String) = 1
+            end
+            @testitem "helper" setup = [Runs] begin
+                Runs.run_script()
+            end
+            @testitem "overload" setup = [Runs] begin
+                Runs.inspect("")
+            end
+            @testitem "source script" begin
+                include("../src/check_api.jl")
+            end
+            """)
+        write_file(root, "src/check_api.jl", analysis * "\n")
         git_run(root, "add", "-A")
         git_run(root, "commit", "-q", "-m", "analysis")
         commit = strip(git_run(root, "rev-parse", "HEAD"))
-        entry = "[testsets.helper]\nstatus = \"ok\"\nms = 1\nfunctions = { \"src/P.jl\" = \"\" }\n"
+        entry = join("[testsets.\"$name\"]\nstatus = \"ok\"\nms = 1\nfunctions = { \"src/P.jl\" = \"\" }\n" for name in ("helper", "overload", "source script"))
         write_file(root, "map.toml", replace(read(joinpath(root, "map.toml"), String), r"commit = \"\w+\"" => "commit = \"$commit\"") * entry)
-        @test Fallout.analysis_files(Fallout.Snapshot(root, ""), ["src"]) == ["scripts/inner.jl", "scripts/outer.jl", "test/helper_tests.jl", "test/sub/b_tests.jl"]
+        @test Fallout.analysis_files(Fallout.Snapshot(root, ""), ["src"]) == ["scripts/inner.jl", "scripts/outer.jl", "src/check_api.jl", "test/helper_tests.jl", "test/sub/b_tests.jl"]
         selection = selected_after(root, "src/P.jl", "labels() = LABELS", "labels() = LABELS\nconst HIDDEN = 1")
-        @test names_in(selection) == ["helper", "package script", "script"]
+        @test names_in(selection) == ["helper", "package script", "script", "source script"]
         @test all(==(Fallout.STATIC_ANALYSIS_REASON), last.(selection.reasons))
         @test selected_names(root, "data/unread.csv", "1", "2") == String[]
     end
@@ -899,7 +920,7 @@ end
 const ITEM_RUNNER = """
 using Test, P
 const PATTERN = Regex(only(ARGS))
-items(part) = Meta.isexpr(part, (:toplevel, :block)) ? reduce(vcat, map(items, part.args); init = []) : [part]
+items(part) = Meta.isexpr(part, (:toplevel, :block, :module)) ? reduce(vcat, map(items, part.args); init = []) : [part]
 for file in ("a_tests.jl", "sub/b_tests.jl"), item in items(Meta.parseall(read(joinpath(@__DIR__, file), String)))
     Meta.isexpr(item, :macrocall) && occursin(PATTERN, item.args[3]) || continue
     println("ran ", item.args[3])
@@ -913,7 +934,7 @@ end
     write_file(root, "Project.toml", "name = \"P\"\nuuid = \"f0000000-0000-4000-8000-000000000002\"\n")
     write_file(root, "src/P.jl", PACKAGE)
     write_file(root, "test/runtests.jl", ITEM_RUNNER)
-    write_file(root, "test/a_tests.jl", "begin\n@testitem \"f\" begin\n    @test P.f(1) == 2\nend\nend\n")
+    write_file(root, "test/a_tests.jl", "begin\nmodule Nested\n@testitem \"f\" begin\n    @test P.f(1) == 2\nend\nend\nend\n")
     write_file(root, "test/sub/b_tests.jl", "@testitem \"f and \\\\Export\" begin\n    @test P.g(P.f(1)) == 4\nend\n")
     git_run(root, "add", "-A")
     git_run(root, "commit", "-q", "-m", "base")

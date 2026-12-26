@@ -59,8 +59,6 @@ struct Located
     item::Item
 end
 
-item_start(item::Item)::Int = item.first
-
 first_line(node::JS.SyntaxNode)::Int = JS.source_line(node)
 
 function last_line(node::JS.SyntaxNode)::Int
@@ -244,9 +242,9 @@ function testset_nodes(node::JS.SyntaxNode)::Vector{JS.SyntaxNode}
     return JS.SyntaxNode[]
 end
 
-"Whether `node` is a block (`begin … end`, or statements on one line) that holds testsets or shared test setups."
+"Whether `node` is a block (`begin … end`, statements on one line) or a module that holds testsets or shared test setups."
 function groups_tests(node::JS.SyntaxNode)::Bool
-    return JS.kind(node) in (K"block", K"toplevel") && !JS.is_leaf(node) &&
+    return JS.kind(node) in (K"block", K"toplevel", K"module") && !JS.is_leaf(node) &&
         any(part -> !isempty(testset_nodes(part)) || setup_call(part) || groups_tests(part), JS.children(node))
 end
 
@@ -1131,14 +1129,9 @@ function items_delta(
         hunks::AbstractVector{Hunk},
     )::Delta
     hunks = [hunk for hunk in hunks if !ignorable(hunk, old_items, new_items)]
-    old_hit = unique(
-        item_start,
-        collect(Item, Iterators.flatten((items_hit_old(old_items, hunk) for hunk in hunks))),
-    )
-    new_hit = unique(
-        item_start,
-        collect(Item, Iterators.flatten((items_hit_new(new_items, hunk) for hunk in hunks))),
-    )
+    # Two items can share a line, so each counts by itself (`Item`s compare by identity).
+    old_hit = unique(collect(Item, Iterators.flatten((items_hit_old(old_items, hunk) for hunk in hunks))))
+    new_hit = unique(collect(Item, Iterators.flatten((items_hit_new(new_items, hunk) for hunk in hunks))))
     return Delta(String(path), old_hit, new_hit)
 end
 
@@ -1246,40 +1239,34 @@ function name_closure(seeds::Set{String}, binders::AbstractVector{Located})::Set
     return name_closure(grown, binders)
 end
 
-"Whether `item` reads or analyses code itself, or mentions a name that does."
-function static_user(item::Item, names::AbstractSet{String})::Bool
-    return static_item(item) || !isdisjoint(item.mentions, names)
+"Whether `item` reads or analyses code itself, mentions a name of `names`, or names a file of `scripts`."
+function static_user(item::Item, names::AbstractSet{String}, scripts::AbstractVector{<:AbstractString})::Bool
+    return static_item(item) || !isdisjoint(item.mentions, names) || any(file -> names_file(item.text, file), scripts)
 end
 
 """
-    static_closure(names, binders)
+    static_closure(binders, scripts)
 
-The test definitions whose use reads or analyses code: `names` plus every name, not one of
-Base's, whose defining items are all static users (`static_item` finds the markers). A name with one ordinary definition (a struct
-whose constructor method also reports a leak, a helper shared with ordinary tests) stays
-out, so ordinary testsets that use it are not taken for static analysis.
+The names of the test definitions `binders` whose use reads or analyses code, by themselves or
+through the files `scripts`. Every definition of a name must do so, and Base's names stay out.
+A struct whose constructor also reports a leak therefore stays out, as does a helper that
+ordinary tests share.
 """
-function static_closure(names::Set{String}, binders::AbstractVector{Located})::Set{String}
-    candidates = unique(
-        collect(String, Iterators.flatten((binder.item.keys for binder in binders if static_user(binder.item, names))))
-    )
-    grown = union(
-        names,
-        [
-            name
-                for name in candidates
-                if !isdefined(Base, Symbol(name)) &&
-                all(
-                    static_user(binder.item, names)
-                    for binder in binders
-                    if name in binder.item.keys
-                )
-        ],
-    )
-    if length(grown) == length(names)
-        return names
+function static_closure(binders::AbstractVector{Located}, scripts::AbstractVector{<:AbstractString})::Set{String}
+    ordinary = [binder.item for binder in binders if !static_user(binder.item, Set{String}(), scripts)]
+    names = Set{String}()
+    while true
+        taken = Set(Iterators.flatten(item.keys for item in ordinary))
+        grown = Set(
+            name for binder in binders for name in binder.item.keys
+                if !(name in taken) && !isdefined(Base, Symbol(name))
+        )
+        if grown == names
+            return names
+        end
+        names = grown
+        filter!(item -> isdisjoint(item.mentions, names), ordinary)
     end
-    return static_closure(grown, binders)
 end
 
 function describe_item(path::AbstractString, item::Item)::String
@@ -1552,15 +1539,12 @@ end
 """
     analysis_files(snapshot, sources)
 
-The `.jl` files outside the directories `sources` that analyse code, and those that name one of
+The `.jl` files that analyse code, and those outside the directories `sources` that name one of
 them. A test that names one is static analysis.
 """
 function analysis_files(snapshot::Snapshot, sources::AbstractVector{<:AbstractString})::Vector{String}
     analysing = String[]
     for path in files_holding(snapshot, vcat(collect(STATIC_MARKERS), "names("))
-        if any(within(path, dir) for dir in sources)
-            continue
-        end
         tree = parsed(read_file(snapshot, path), path)
         if tree isa JS.SyntaxNode && any(static_item, tree_items(tree))
             push!(analysing, path)
@@ -1623,9 +1607,7 @@ function SelectionContext(
             for located in new_tests
             if located.item.kind in (:function, :binding, :other)
     ]
-    # A helper that runs a script which analyses code does so itself.
-    runs_analysis = [name for binder in test_binders if any(file -> names_file(binder.item.text, file), analysis_files) for name in binder.item.keys]
-    static_names = static_closure(Set{String}(runs_analysis), test_binders)
+    static_names = static_closure(test_binders, analysis_files)
     return SelectionContext(
         map, collect(Located, old_sources), collect(Located, new_tests),
         Dict{String, Set{String}}(suite_files), Set{String}(runnable), test_binders, static_names, String[analysis_files...],
@@ -1996,11 +1978,7 @@ function select_deltas(
     static_reasons = [
         located.item.name => STATIC_ANALYSIS_REASON
             for located in new_testsets
-            if any_jl &&
-            (
-                static_item(located.item) || !isdisjoint(located.item.mentions, static_names) ||
-                any(file -> names_file(located.item.text, file), context.analysis_files)
-            )
+            if any_jl && static_user(located.item, static_names, context.analysis_files)
     ]
     weak_reasons = [name => PARTIAL_COVERAGE_REASON * entry.status for (name, entry) in map.testsets if any_jl && entry.status != "ok"]
 
