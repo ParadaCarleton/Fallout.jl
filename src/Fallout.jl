@@ -1267,6 +1267,7 @@ function static_closure(binders::AbstractVector{Located}, scripts::AbstractVecto
         names = grown
         filter!(item -> isdisjoint(item.mentions, names), ordinary)
     end
+    return
 end
 
 function describe_item(path::AbstractString, item::Item)::String

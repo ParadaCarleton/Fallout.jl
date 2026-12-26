@@ -865,7 +865,8 @@ end
         root = mktempdir()
         test_item_fixture(root)
         write_file(root, "scripts/inner.jl", analysis * "\n")
-        write_file(root, "test/helper_tests.jl", """
+        write_file(
+            root, "test/helper_tests.jl", """
             @testsetup module Runs
             run_script() = include("../scripts/outer.jl")
             inspect(::Int) = include("../scripts/outer.jl")
@@ -880,7 +881,8 @@ end
             @testitem "source script" begin
                 include("../src/check_api.jl")
             end
-            """)
+            """
+        )
         write_file(root, "src/check_api.jl", analysis * "\n")
         git_run(root, "add", "-A")
         git_run(root, "commit", "-q", "-m", "analysis")
