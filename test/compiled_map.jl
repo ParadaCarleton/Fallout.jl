@@ -37,6 +37,10 @@ read_deep() = DEEP
 end
 const OUTER = Rules.make_deep()
 read_outer() = OUTER
+default_handler() = 8
+const HANDLERS = Dict{Symbol, Function}()
+HANDLERS[:default] = default_handler
+dispatch() = HANDLERS[:default]()
 choose_handler() = plain
 const CHOSEN = choose_handler()
 run_chosen(x) = CHOSEN(x)
@@ -107,6 +111,9 @@ end
 @testitem "named module" begin
     CompiledFixture.read_outer()
 end
+@testitem "registered" begin
+    CompiledFixture.dispatch()
+end
 @testitem "chosen" begin
     CompiledFixture.run_chosen(1)
 end
@@ -160,7 +167,7 @@ end
     delete!(bodies, "failed")
     options = (;
         package, setups = [Base.invokelatest(getglobal, Main, :Shared)], milliseconds = Dict("plain" => 5), tests = "test", sources = ["src"], runner = "test/runtests.jl",
-        project = ".", commit = String(strip(git_run(root, "rev-parse", "HEAD"))),
+        project = ".", commit = "HEAD",
     )
     build(chosen::AbstractDict{<:AbstractString, <:Function})::Nothing = Base.invokelatest(Fallout.CompiledMap.build, root, "maps/map.toml", chosen; options...)
     @test_throws "has not run" build(bodies)
@@ -173,6 +180,7 @@ end
     reach(name::AbstractString)::Set{String} = get(map.testsets[name].functions, "src/CompiledFixture.jl", Set{String}())
     @test reach("plain") == Set(["plain(x)", "nested(x)"])
     @test map.testsets["plain"].ms == 5
+    @test map.commit == strip(git_run(root, "rev-parse", "HEAD"))
     @test "keyed(x;scale=2)" in reach("keyed")
     @test issubset(["in_task()", "task_body()"], reach("task"))
     @test issubset(["apply(f,x)", "stored(x)"], reach("stored"))
@@ -185,6 +193,8 @@ end
     @test !("eager()" in reach("plain"))
     @test "make_deep()" in reach("nested module")
     @test "make_deep()" in reach("named module")
+    @test "default_handler()" in reach("registered")
+    @test !("default_handler()" in reach("table"))
     @test "choose_handler()" in reach("chosen")
     # Both modules have a `prepare` and a `DEFAULT`; only one calls the first to make the second.
     @test !("prepare()" in reach("left"))
@@ -244,11 +254,6 @@ end
 
 @testset "callable types are read from every form a signature takes" begin
     CompiledMap = Fallout.CompiledMap
-    @test CompiledMap.free_type(Type{Vector{Int}}) == Type{<:Array}
-    @test CompiledMap.free_type(Type{T} where {T}) == Type{T} where {T}
-    @test CompiledMap.free_type(typeof(sin)) == typeof(sin)
-    @test CompiledMap.free_type(Union{Int, String}) == Union{Int, String}
-    @test CompiledMap.free_type(F where {F <: AbstractString}) == AbstractString
     @test CompiledMap.constructor_type(Integer) == Type{Integer}
     @test isempty(CompiledMap.callable_names(F where {F}))
     @test first(CompiledMap.callable_names(Type{Int})) === Int.name
@@ -260,4 +265,29 @@ end
     foreach(part -> CompiledMap.mention!(found, code, part), (QuoteNode(:git), QuoteNode(sin), Core.GotoIfNot(GlobalRef(Base, :cos), 1), Core.ReturnNode(GlobalRef(Core, :Int)), Core.ReturnNode(), GlobalRef(Core, :isa), GlobalRef(Fallout, :absent), 1))
     # A type stands for its constructors and for calls of its values.
     @test found == Base.IdSet{Any}([typeof(Fallout.git), typeof(sin), typeof(cos), Int, Type{<:Int}])
+end
+
+@testset "code that runs as a module loads is read in its own module" begin
+    CompiledMap = Fallout.CompiledMap
+    text = """
+    module Outer
+    @testmodule Shared begin
+        const READY = prepare()
+    end
+    module Inner
+    const LIMIT = 1
+    end
+    struct Plain end
+    using Test
+    end
+    """
+    items = Fallout.source_items(text, "a.jl")
+    loaded = CompiledMap.load_items([Fallout.Located("a.jl", item) for item in items])
+    @test "prepare" in only(filter(item -> "READY" in item.keys, loaded[:Shared])).mentions
+    @test !haskey(loaded, :Plain) && !haskey(loaded, :Test)
+    # A runner can put the setup in a module of any name; a plain module stands where its file says.
+    @test CompiledMap.stands_in(only(loaded[:READY]), ["Main", "Container", "Shared"])
+    @test !CompiledMap.stands_in(only(loaded[:READY]), ["Main", "Container"])
+    @test CompiledMap.stands_in(only(loaded[:LIMIT]), ["Outer", "Inner"])
+    @test !CompiledMap.stands_in(only(loaded[:LIMIT]), ["Outer", "Other"])
 end

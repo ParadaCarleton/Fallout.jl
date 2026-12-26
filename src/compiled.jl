@@ -22,12 +22,12 @@ function method_place(tracker::Module, method::Method)::Tuple{String, Int}
 end
 
 """
-The code whose reach a map records: the package under test with its extensions, and the modules
-of the tests and of the scripts that they include. `setups` are the modules of the shared test
-setups.
+The code whose reach a map records. `modules` are the package under test and its extensions.
+The modules of the tests, and of the scripts that they include, count too (`in_code`).
+`setups` are the modules of the shared test setups.
 
-`loaded` holds, for each name that code at the top level of a file assigns, the items that
-assign it. Such code runs as its module loads, which leaves no edge.
+`loaded` holds, for each name, the statements at the top level of a file that assign or fill
+it (`load_items`). They run as their module loads, which leaves no edge.
 
 `items` are the parsed items of the tracked files, and `files` the numbers of each file's items.
 `found` keeps where each method is written (`definition_number`).
@@ -48,20 +48,38 @@ function Code(
         package::Module, setups::AbstractVector{Module}, items::AbstractVector{Fallout.Located},
         placements::StaticMap.Placements,
     )::Code
-    loaded = Dict{Symbol, Vector{Fallout.Item}}()
-    for item in Iterators.map(located -> located.item, items)
-        # An assignment has no name of its own, and the code of a shared setup has the setup's.
-        # Any other binding is a struct or a macro, which runs nothing as it loads.
-        if item.kind == :binding && (isempty(item.name) || item.name == item.scope)
-            foreach(name -> push!(get!(Vector{Fallout.Item}, loaded, Symbol(name)), item), item.keys)
-        end
-    end
     files = Dict{String, Vector{Int}}()
     for (number, located) in enumerate(items)
         push!(get!(Vector{Int}, files, located.path), number)
     end
-    return Code(package, package_modules(package), setups, loaded, items, files, placements, get(Base.loaded_modules, CODE_TRACKING, nothing), IdDict{Method, Int}())
+    return Code(package, package_modules(package), setups, load_items(items), items, files, placements, get(Base.loaded_modules, CODE_TRACKING, nothing), IdDict{Method, Int}())
 end
+
+"""
+    load_items(items)
+
+The statements that run as a module loads, by the names whose values they decide.
+An assignment decides the names it defines. The code of a shared setup also decides the setup.
+Any other statement (`HANDLERS[:a] = f`, `push!(HANDLERS, f)`) can fill each name it mentions.
+A struct, a macro and an import run nothing that a call can miss.
+"""
+function load_items(items::AbstractVector{Fallout.Located})::Dict{Symbol, Vector{Fallout.Item}}
+    loaded = Dict{Symbol, Vector{Fallout.Item}}()
+    for item in Iterators.map(located -> located.item, items)
+        names = if isempty(item.keys) && item.kind in (:binding, :other) && !occursin(r"^\s*(using|import|export|public)\b", item.text)
+            item.mentions
+        elseif item.kind == :binding && (isempty(item.name) || in_setup(item))
+            item.keys
+        else
+            String[]
+        end
+        foreach(name -> push!(get!(Vector{Fallout.Item}, loaded, Symbol(name)), item), names)
+    end
+    return loaded
+end
+
+"""Whether `item` is code of a shared test setup: such an item has the name of the setup that it stands in."""
+in_setup(item::Fallout.Item)::Bool = !isempty(item.name) && item.name == last(split(item.scope, '.'))
 
 """The package and its loaded extensions. Julia derives an extension's id from the id of its package."""
 function package_modules(package::Module)::Vector{Module}
@@ -153,19 +171,6 @@ function constructor_type(@nospecialize(type::Type))::Type
         return Type{type}
     end
     return Type{<:type}
-end
-
-"""A callable's type with every parameter free, as `mentions` gives it."""
-function free_type(@nospecialize(type::Any))::Any
-    body = Base.unwrap_unionall(type)
-    if body isa TypeVar
-        return free_type(body.ub)
-    end
-    if Base.isType(body)
-        built = Base.unwrap_unionall(built_type(body))
-        return built isa DataType ? constructor_type(built.name.wrapper) : type
-    end
-    return body isa DataType ? body.name.wrapper : type
 end
 
 """The names under which a method of callables of type `type` can stand: its own and those of the types above it."""
@@ -290,19 +295,34 @@ end
 """
     load_identifiers(code, owner, name)
 
-The identifiers in the code that assigns `name` of module `owner` as the module loads. An item
-knows only the modules that its file opens, so those must end the module's path.
+The identifiers in the code that decides the value of `name` of module `owner` as the module
+loads. A function or a type is not filled, so only its own assignment counts.
 """
 function load_identifiers(code::Code, owner::Module, name::Symbol)::Vector{Symbol}
     path = String[String(part) for part in fullname(owner)]
+    fixed = getglobal(owner, name) isa Union{Function, Type, Module}
     found = Set{String}()
     for item in get(Vector{Fallout.Item}, code.loaded, name)
-        opened = split(item.scope, '.'; keepempty = false)
-        if length(opened) <= length(path) && opened == path[(end - length(opened) + 1):end]
+        if stands_in(item, path) && !(fixed && !(String(name) in item.keys))
             union!(found, item.mentions)
         end
     end
     return Symbol.(collect(found))
+end
+
+"""
+    stands_in(item, path)
+
+Whether `item` can stand in the module of full name `path`. An item knows only the modules that
+its file opens, so those must end the path. A test runner puts a shared setup in a module of
+its own choice, so there only the setup's name must be on the path.
+"""
+function stands_in(item::Fallout.Item, path::AbstractVector{String})::Bool
+    if in_setup(item)
+        return item.name in path
+    end
+    opened = split(item.scope, '.'; keepempty = false)
+    return length(opened) <= length(path) && opened == path[(end - length(opened) + 1):end]
 end
 
 """
@@ -569,6 +589,8 @@ function build(
     )::Nothing
     layout = Fallout.Layout(root; tests, suites = "", suite_pattern = Fallout.DEFAULT_SUITE_PATTERN)
     Fallout.require_committed(root, commit, layout, runner, sources, project)
+    # A branch or `HEAD` moves; the map must keep naming this tree.
+    revision = String(strip(Fallout.git(root, "rev-parse", "--verify", string(commit, "^{commit}"))))
     snapshot = Fallout.Snapshot(String(root), "")
     located = Fallout.test_items(snapshot, layout)
     names = [entry.item.name for entry in located if entry.item.kind == :testset]
@@ -618,7 +640,7 @@ function build(
     )
     meta = Dict{String, Any}(
         Fallout.layout_meta(layout)...,
-        "commit" => commit, "built" => string(Dates.now()), "julia" => string(VERSION), "compiled" => true,
+        "commit" => revision, "built" => string(Dates.now()), "julia" => string(VERSION), "compiled" => true,
         "runner" => runner, "project" => project, "sources" => sources,
         "environment" => Fallout.environment_digest(root, sources, project),
     )

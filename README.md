@@ -166,8 +166,9 @@ its time. `setups` are the modules of the shared test setups. Leave out a testse
 - It enters a method through its callable's type only once the code reached so far names every
   function type in the method's signature.
 - Code at the top level of a file runs as its module loads. A source that names a constant
-  reaches the functions named where the constant is assigned, and a testset that names a shared
-  setup reaches those named in the setup's own code.
+  reaches the functions named where the constant is assigned or filled
+  (`HANDLERS[:default] = handler`). A testset that names a shared setup reaches those named in
+  the setup's own code.
 - A function that no reached source names, for instance one read from a file, can be missed. Run
   the whole suite at intervals, and compare its failures with the selection.
 - With Revise, build the map after the run and before the next edit.
