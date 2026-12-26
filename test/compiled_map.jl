@@ -123,6 +123,8 @@ __init__() = (count_up!(); nothing)
 end
 only_in_helper() = 1
 only_through_setup() = 1
+const OPTIONAL = missing
+guarded(x) = ismissing(OPTIONAL) ? x : OPTIONAL(x, :name)
 module Backend
 decode() = 1
 encode() = 1
@@ -238,6 +240,9 @@ end
 @testitem "field of a module" begin
     Base.invokelatest(Base.inferencebarrier(getfield(CompiledFixture.Backend, :encode)))
 end
+@testitem "guarded" begin
+    CompiledFixture.guarded(1)
+end
 @testitem "reads rows" begin
     "helpers.jl"
 end
@@ -270,6 +275,7 @@ end
 const HELPERS = """
 run_case() = CompiledFixture.only_in_helper()
 read(joinpath(@__DIR__, "rows.csv"), String)
+read_mode() = read(joinpath(@__DIR__, "..", "data", "mode.txt"), String)
 """
 
 "Every test item of a file as a function in a module of its own, with the file's shared setups in `Main`."
@@ -301,6 +307,7 @@ end
     write_file(root, "test/items.jl", COMPILED_ITEMS)
     write_file(root, "test/helpers.jl", HELPERS)
     write_file(root, "test/rows.csv", "1,2")
+    write_file(root, "data/mode.txt", "fast")
     write_file(root, ".gitignore", "maps/\n")
     git_run(root, "add", "-A")
     git_run(root, "commit", "-q", "-m", "base")
@@ -322,6 +329,10 @@ end
     Core.eval(package, :(helper() = 7))
     Core.eval(package, :(Base.isless(left::Row, right::Row) = left.rank > right.rank))
     @test_throws "no testset in test is called absent" build(Dict("absent" => bodies["plain"]))
+    # Only the helper file names the data.
+    write_file(root, "data/mode.txt", "slow")
+    @test_throws "in data/mode.txt" build(bodies)
+    write_file(root, "data/mode.txt", "fast")
     build(bodies)
 
     # A relative path starts at the root, as `select` reads it.
@@ -408,7 +419,13 @@ end
     @test map.sources == ["src"] && map.scripts == ["test/helpers.jl"]
     write_file(root, "test/helpers.jl", replace(HELPERS, "only_in_helper()" => "only_in_helper() + 1"))
     @test names_in(select_testsets(root, map, map.commit, "")) == ["failed", "helper file", "reads rows", "repeated"]
+    # An edit in memory selects the same as one on disk, whatever the disk holds.
+    selector = Fallout.EditSelector(root; map = "maps/map.toml", build = false)
+    @test names_in(Fallout.select_edit(selector, "test/helpers.jl", HELPERS)) == String[]
     write_file(root, "test/helpers.jl", HELPERS)
+    selector = Fallout.EditSelector(root; map = "maps/map.toml", build = false)
+    helper_edit = replace(HELPERS, "only_in_helper()" => "only_in_helper() + 1")
+    @test names_in(Fallout.select_edit(selector, "test/helpers.jl", helper_edit)) == ["failed", "helper file", "reads rows", "repeated"]
     # The testset names the script, which names the data.
     write_file(root, "test/rows.csv", "3,4")
     @test "reads rows" in names_in(select_testsets(root, map, map.commit, ""))

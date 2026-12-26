@@ -1493,11 +1493,22 @@ function change_set(
     ]
     files = String[]
     if isempty(full)
-        # A comment counts too: a test can read the file's text. So a script that the map covers stays here.
-        outside = [change.path for (change, class) in zip(changes, classes) if class != :source || change.path in map.scripts]
-        files = collect(keys(naming_files(new_snapshot, map.sources, outside)))
+        # A comment counts too: a test can read the file's text.
+        files = named_files(new_snapshot, map, changes, classes)
     end
     return ChangeSet(changes, classes, deltas, old_snapshot, new_snapshot, new_tests, files, full)
+end
+
+"""
+The files outside the source directories that `changes` touch, and the scripts that name them
+(`naming_files`). A script that the map covers counts here too, since a testset can read its text.
+"""
+function named_files(
+        snapshot::Snapshot, map::CoverageMap,
+        changes::AbstractVector{FileChange}, classes::AbstractVector{Symbol},
+    )::Vector{String}
+    outside = String[change.path for (change, class) in zip(changes, classes) if class != :source || change.path in map.scripts]
+    return collect(keys(naming_files(snapshot, map.sources, outside)))
 end
 
 "The selection of a change set that runs the full suite: every runnable testset, for each of the reasons `full`."
@@ -1742,7 +1753,16 @@ function select_change_set(
     end
     test_deltas = Delta[set.deltas[index] for index in kept if set.classes[index] == :test]
     any_jl = any(endswith(set.changes[index].path, ".jl") for index in kept) || (edit !== nothing && edited)
-    return select_deltas(context, source_deltas, test_deltas, set.files, any_jl)
+    files = set.files
+    if edit !== nothing && edit.path in context.map.scripts
+        changes, classes = set.changes[kept], set.classes[kept]
+        if edited
+            push!(changes, FileChange(edit.path, :modified, Hunk[]))
+            push!(classes, :source)
+        end
+        files = named_files(set.new_snapshot, context.map, changes, classes)
+    end
+    return select_deltas(context, source_deltas, test_deltas, files, any_jl)
 end
 
 """
@@ -2136,10 +2156,10 @@ function EditSelector(
     end
     set = change_set(root, coverage, coverage.commit, "")
     context = selection_context(coverage, set.old_snapshot, set.new_snapshot, set.new_tests; any_jl = true)
-    present = Set(snapshot_source_files(set.old_snapshot, coverage.sources))
+    present = Set(covered_files(set.old_snapshot, coverage))
     texts = Dict{String, String}()
     items = Dict{String, Vector{Item}}()
-    for path in snapshot_source_files(set.new_snapshot, coverage.sources)
+    for path in covered_files(set.new_snapshot, coverage)
         held = path in present
         texts[path] = held ? read_file(set.old_snapshot, path) : ""
         items[path] = items_at(set.old_snapshot, path, held)
@@ -2652,7 +2672,7 @@ function refresh_map(
         environment_digest(root, String[meta["sources"]...], project)
     builder_changed = haskey(meta, "static") &&
         get(meta, "builder_fingerprint", "") != StaticMap.builder_fingerprint()
-    if commit_exists(root, old_commit) && isempty(code_changes(root, old_commit, Layout(meta), meta["runner"], String[meta["sources"]...], project)) &&
+    if commit_exists(root, old_commit) && isempty(code_changes(root, old_commit, Layout(meta), meta["runner"], String[meta["sources"]...], project; scripts = String[get(meta, "scripts", String[])...])) &&
             !environment_changed && !builder_changed
         return String[]
     end
@@ -2711,7 +2731,7 @@ commit_exists(root::AbstractString, commit::AbstractString)::Bool = success(
 
 The files that a map built at `commit` depends on and that differ in the working tree. These are
 the runner, `.jl` files, environment files and files under the tests directory. A file that the
-sources, the tests or a script they name hold the name of counts too.
+sources, the tests, the covered `scripts` or a script they name hold the name of counts too.
 """
 function code_changes(
         root::AbstractString,
@@ -2719,7 +2739,8 @@ function code_changes(
         layout::Layout,
         runner::AbstractString,
         sources::AbstractVector{<:AbstractString},
-        project::AbstractString,
+        project::AbstractString;
+        scripts::AbstractVector{<:AbstractString} = String[],
     )::Vector{String}
     paths = [change.path for change in file_changes(root, commit, "")]
     known(path::AbstractString)::Bool = path == runner || endswith(path, ".jl") || dependency_file(path, sources, project) || within(path, tests_directory(layout))
@@ -2730,7 +2751,7 @@ function code_changes(
     snapshot = Snapshot(String(root), "")
     items = vcat(
         test_items(snapshot, layout),
-        [Located(path, item) for path in snapshot_source_files(snapshot, sources) for item in items_at(snapshot, path, true)],
+        [Located(path, item) for path in vcat(snapshot_source_files(snapshot, sources), scripts) for item in items_at(snapshot, path, true)],
     )
     named = Set{String}()
     for (file, origins) in naming_files(snapshot, sources, others)
@@ -2748,12 +2769,13 @@ function require_committed(
         layout::Layout,
         runner::AbstractString,
         sources::AbstractVector{<:AbstractString},
-        project::AbstractString,
+        project::AbstractString;
+        scripts::AbstractVector{<:AbstractString} = String[],
     )::Nothing
     if layout.kind == :items && any(within(dir, layout.tests) || within(layout.tests, dir) || dir == layout.tests for dir in sources)
         error("the tests directory ", layout.tests, " overlaps a source directory: a file is a test or a source")
     end
-    uncommitted = code_changes(root, commit, layout, runner, sources, project)
+    uncommitted = code_changes(root, commit, layout, runner, sources, project; scripts)
     if !isempty(uncommitted)
         error(
             "the working tree differs from commit ", commit, " in ", join(uncommitted, ", "),

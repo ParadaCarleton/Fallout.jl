@@ -461,7 +461,8 @@ looked_up(::AbstractDict{<:Integer}, part::GlobalRef)::GlobalRef = part
 function looked_up(globals::AbstractDict{<:Integer}, part::Expr)::Union{GlobalRef, Nothing}
     if part.head == :call && length(part.args) == 3
         lookup, home, name = part.args
-        if operand(globals, lookup) in (getproperty, getfield, getglobal) && name isa QuoteNode && name.value isa Symbol
+        # `in` compares with `==`, which has no answer for an operand that holds `missing`.
+        if any(Base.Fix1(===, operand(globals, lookup)), (getproperty, getfield, getglobal)) && name isa QuoteNode && name.value isa Symbol
             home = operand(globals, home)
             return home isa Module ? GlobalRef(home, name.value) : nothing
         end
@@ -839,7 +840,6 @@ function build(
     layout = Fallout.Layout(root; tests, suites = "", suite_pattern = Fallout.DEFAULT_SUITE_PATTERN)
     # A branch or `HEAD` moves; the map must keep naming this tree.
     revision = String(strip(Fallout.git(root, "rev-parse", "--verify", string(commit, "^{commit}"))))
-    Fallout.require_committed(root, revision, layout, runner, sources, project)
     snapshot = Fallout.Snapshot(String(root), "")
     located = Fallout.test_items(snapshot, layout)
     test_files = unique(entry.path for entry in located)
@@ -850,6 +850,7 @@ function build(
     end
     source_files = Fallout.snapshot_source_files(snapshot, sources)
     scripts = setdiff(script_files(snapshot), source_files, test_files)
+    Fallout.require_committed(root, revision, layout, runner, sources, project; scripts)
     append!(source_files, scripts)
     files = union(source_files, test_files)
     parsed = Dict(path => Fallout.items_at(snapshot, path, true) for path in files)
