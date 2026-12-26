@@ -1493,22 +1493,11 @@ function change_set(
     ]
     files = String[]
     if isempty(full)
-        # A comment counts too: a test can read the file's text.
-        files = named_files(new_snapshot, map, changes, classes)
+        # A comment counts too: a test can read the file's text. So a script that the map covers stays here.
+        outside = [change.path for (change, class) in zip(changes, classes) if class != :source || change.path in map.scripts]
+        files = collect(keys(naming_files(new_snapshot, map.sources, outside)))
     end
     return ChangeSet(changes, classes, deltas, old_snapshot, new_snapshot, new_tests, files, full)
-end
-
-"""
-The files outside the source directories that `changes` touch, and the scripts that name them
-(`naming_files`). A script that the map covers counts here too, since a testset can read its text.
-"""
-function named_files(
-        snapshot::Snapshot, map::CoverageMap,
-        changes::AbstractVector{FileChange}, classes::AbstractVector{Symbol},
-    )::Vector{String}
-    outside = String[change.path for (change, class) in zip(changes, classes) if class != :source || change.path in map.scripts]
-    return collect(keys(naming_files(snapshot, map.sources, outside)))
 end
 
 "The selection of a change set that runs the full suite: every runnable testset, for each of the reasons `full`."
@@ -1541,7 +1530,7 @@ function selection_context(
         Located, Iterators.flatten(
             (
                 [Located(path, item) for item in items_at(old_snapshot, path, true)]
-                    for path in covered_files(old_snapshot, map)
+                    for path in covered_files(old_snapshot, map.sources, map.scripts)
             )
         )
     )
@@ -1599,10 +1588,10 @@ function snapshot_source_files(
     )
 end
 
-"The `.jl` files of a snapshot that `map` covers: those of its source directories, and its scripts."
-function covered_files(snapshot::Snapshot, map::CoverageMap)::Vector{String}
-    scripts = isempty(map.scripts) ? String[] : intersect(map.scripts, snapshot_source_files(snapshot, ["."]))
-    return vcat(snapshot_source_files(snapshot, map.sources), scripts)
+"The `.jl` files of a snapshot that a map covers: those of its directories `sources`, and those of its `scripts` that exist there."
+function covered_files(snapshot::Snapshot, sources::AbstractVector{<:AbstractString}, scripts::AbstractVector{<:AbstractString})::Vector{String}
+    present = isempty(scripts) ? String[] : intersect(scripts, snapshot_source_files(snapshot, ["."]))
+    return vcat(snapshot_source_files(snapshot, sources), present)
 end
 
 """
@@ -1753,16 +1742,7 @@ function select_change_set(
     end
     test_deltas = Delta[set.deltas[index] for index in kept if set.classes[index] == :test]
     any_jl = any(endswith(set.changes[index].path, ".jl") for index in kept) || (edit !== nothing && edited)
-    files = set.files
-    if edit !== nothing && edit.path in context.map.scripts
-        changes, classes = set.changes[kept], set.classes[kept]
-        if edited
-            push!(changes, FileChange(edit.path, :modified, Hunk[]))
-            push!(classes, :source)
-        end
-        files = named_files(set.new_snapshot, context.map, changes, classes)
-    end
-    return select_deltas(context, source_deltas, test_deltas, files, any_jl)
+    return select_deltas(context, source_deltas, test_deltas, set.files, any_jl)
 end
 
 """
@@ -2156,10 +2136,10 @@ function EditSelector(
     end
     set = change_set(root, coverage, coverage.commit, "")
     context = selection_context(coverage, set.old_snapshot, set.new_snapshot, set.new_tests; any_jl = true)
-    present = Set(covered_files(set.old_snapshot, coverage))
+    present = Set(snapshot_source_files(set.old_snapshot, coverage.sources))
     texts = Dict{String, String}()
     items = Dict{String, Vector{Item}}()
-    for path in covered_files(set.new_snapshot, coverage)
+    for path in snapshot_source_files(set.new_snapshot, coverage.sources)
         held = path in present
         texts[path] = held ? read_file(set.old_snapshot, path) : ""
         items[path] = items_at(set.old_snapshot, path, held)
@@ -2174,7 +2154,8 @@ testset_names(selector::EditSelector)::Vector{String} = sort(collect(selector.co
     select_edit(selector, path, text)
 
 The selection for the edit that makes source file `path` (relative to the root, `/`-separated)
-hold `text`, everything else as the selector found it. A `text` that does not parse raises an
+hold `text`, everything else as the selector found it. A script outside the source directories
+raises an error, also when the map covers it. A `text` that does not parse raises an
 error, as a file that does not parse stops `select`.
 """
 function select_edit(
@@ -2751,7 +2732,7 @@ function code_changes(
     snapshot = Snapshot(String(root), "")
     items = vcat(
         test_items(snapshot, layout),
-        [Located(path, item) for path in vcat(snapshot_source_files(snapshot, sources), scripts) for item in items_at(snapshot, path, true)],
+        [Located(path, item) for path in covered_files(snapshot, sources, scripts) for item in items_at(snapshot, path, true)],
     )
     named = Set{String}()
     for (file, origins) in naming_files(snapshot, sources, others)

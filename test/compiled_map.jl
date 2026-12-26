@@ -419,13 +419,14 @@ end
     @test map.sources == ["src"] && map.scripts == ["test/helpers.jl"]
     write_file(root, "test/helpers.jl", replace(HELPERS, "only_in_helper()" => "only_in_helper() + 1"))
     @test names_in(select_testsets(root, map, map.commit, "")) == ["failed", "helper file", "reads rows", "repeated"]
-    # An edit in memory selects the same as one on disk, whatever the disk holds.
     selector = Fallout.EditSelector(root; map = "maps/map.toml", build = false)
-    @test names_in(Fallout.select_edit(selector, "test/helpers.jl", HELPERS)) == String[]
+    @test_throws "is not a source file of the map" Fallout.select_edit(selector, "test/helpers.jl", HELPERS)
+    # A deleted script leaves the check of the other files whole.
+    rm(joinpath(root, "test/helpers.jl"))
+    write_file(root, "data/mode.txt", "slow")
+    @test_throws "only a process that has run the suite" Fallout.refresh_map(root, map.commit; map = "maps/map.toml")
+    write_file(root, "data/mode.txt", "fast")
     write_file(root, "test/helpers.jl", HELPERS)
-    selector = Fallout.EditSelector(root; map = "maps/map.toml", build = false)
-    helper_edit = replace(HELPERS, "only_in_helper()" => "only_in_helper() + 1")
-    @test names_in(Fallout.select_edit(selector, "test/helpers.jl", helper_edit)) == ["failed", "helper file", "reads rows", "repeated"]
     # The testset names the script, which names the data.
     write_file(root, "test/rows.csv", "3,4")
     @test "reads rows" in names_in(select_testsets(root, map, map.commit, ""))
