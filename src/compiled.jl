@@ -28,7 +28,8 @@ function method_place(tracker::Module, method::Method)::Place
 end
 
 """
-The code whose reach a map records. `modules` are the package under test and its extensions.
+The code whose reach a map records. `modules` are the package under test and its extensions,
+and `homes` those with their inner modules.
 The modules of the tests, and of the scripts that they include, count too (`in_code`).
 `setups` are the modules of the shared test setups.
 
@@ -44,6 +45,7 @@ ran, so its edges count.
 struct Code
     package::Module
     modules::Vector{Module}
+    homes::Vector{Module}
     setups::Vector{Module}
     loaded::Dict{Symbol, Vector{Fallout.Item}}
     items::Vector{Fallout.Located}
@@ -62,7 +64,8 @@ function Code(
     for (number, located) in enumerate(items)
         push!(get!(Vector{Int}, files, located.path), number)
     end
-    return Code(package, package_modules(package), setups, load_items(items), items, files, placements, get(Base.loaded_modules, CODE_TRACKING, nothing), IdDict{Method, Int}(), world)
+    modules = package_modules(package)
+    return Code(package, modules, inner_modules(modules), setups, load_items(items), items, files, placements, get(Base.loaded_modules, CODE_TRACKING, nothing), IdDict{Method, Int}(), world)
 end
 
 """
@@ -101,18 +104,18 @@ function package_modules(package::Module)::Vector{Module}
     return vcat(package, extensions)
 end
 
-"""The package, its extensions and their inner modules."""
-function inner_modules(code::Code)::Vector{Module}
-    modules = copy(code.modules)
-    for home in modules, name in names(home; all = true)
+"""The `modules` and their inner modules."""
+function inner_modules(modules::AbstractVector{Module})::Vector{Module}
+    homes = collect(Module, modules)
+    for home in homes, name in names(home; all = true)
         if isdefined(home, name)
             inner = getglobal(home, name)
             if inner isa Module && inner !== home && parentmodule(inner) === home
-                push!(modules, inner)
+                push!(homes, inner)
             end
         end
     end
-    return modules
+    return homes
 end
 
 """
@@ -120,21 +123,28 @@ end
 
 The callable types that a package runs as it loads, before every testset: its `__init__`
 functions, and what its top-level statements call (`register_defaults!()`). An assignment
-counts for the readers of its name (`load_mentions!`), so here only the calls whose results it
-discards count.
+counts for the readers of its name (`load_mentions!`), so here only its calls with an effect
+count (`effects!`). A macro of the package counts unless it wrote a method: such a macro
+defines something. `code.found` must hold the package's methods (`MethodIndex`).
 """
 function load_calls(code::Code)::Base.IdSet{Any}
     found = Base.IdSet{Any}()
+    # A written method has the line of the macro's call or of the macro's own quoted code.
+    writers = Set(-number for (method, number) in code.found if number < 0 && !startswith(string(method.name), '@'))
     statements = [
-        (; located.item, parsed = Meta.parseall(located.item.text))
-            for located in code.items if located.item.kind in (:binding, :other) && !declaration(located.item)
+        (; located.item, parsed = Meta.parseall(located.item.text), defines = number in writers)
+            for (number, located) in enumerate(code.items) if located.item.kind in (:binding, :other) && !declaration(located.item)
     ]
-    for home in inner_modules(code)
+    for home in code.homes
         path = String.(collect(fullname(home)))
-        for statement in statements
-            if stands_in(statement.item, path)
-                add! = statement.item.kind == :binding ? discarded! : called!
-                add!(found, code, home, statement.parsed, false)
+        for statement in Iterators.filter(statement -> stands_in(statement.item, path), statements)
+            if statement.item.kind == :binding
+                effects!(found, code, home, statement.parsed)
+            else
+                called!(found, code, home, statement.parsed, false)
+            end
+            if !statement.defines
+                own_macros!(found, code, home, statement.parsed, writers)
             end
         end
         if isdefined(home, :__init__)
@@ -148,71 +158,82 @@ end
     called!(found, code, home, part, in_call)
 
 Add the callable types that `part` of a top-level statement of module `home` calls or hands to
-a call. A definition calls nothing yet. `in_call` tells whether `part` stands in a call. A macro
-stands for its expansion.
+a call. A definition calls nothing yet. `in_call` tells whether `part` stands in a call.
 """
 function called!(found::Base.IdSet{Any}, code::Code, home::Module, part::Expr, in_call::Bool)::Nothing
-    if defines(part) || (part.head in (:call, :macrocall) && last_name(first(part.args)) in LOAD_FREE)
+    if defines(part) || calls_nothing(code, home, part)
         return nothing
     elseif part.head == :. && last(part.args) isa QuoteNode
-        owner = named_module(home, first(part.args))
-        return owner === nothing ? nothing : called!(found, code, owner, last(part.args).value, in_call)
-    elseif part.head == :macrocall
-        return foreach(argument -> called!(found, code, home, argument, in_call), expansion(home, part))
+        owner = resolved(home, first(part.args))
+        return owner isa Module ? called!(found, code, owner, last(part.args).value, in_call) : nothing
     end
-    return foreach(argument -> called!(found, code, home, argument, in_call || part.head in (:call, :.)), part.args)
+    inner = part.head == :macrocall ? part.args[3:end] : part.args
+    return foreach(argument -> called!(found, code, home, argument, in_call || part.head in (:call, :.)), inner)
 end
 called!(found::Base.IdSet{Any}, code::Code, home::Module, part::Symbol, in_call::Bool)::Nothing =
     in_call ? mention!(found, code, GlobalRef(home, part)) : nothing
-called!(found::Base.IdSet{Any}, code::Code, ::Module, part::GlobalRef, in_call::Bool)::Nothing =
-    in_call ? mention!(found, code, part) : nothing
 called!(::Base.IdSet{Any}, ::Code, ::Module, @nospecialize(::Any), ::Bool)::Nothing = nothing
 
-"""Add what `called!` adds for the statements in `part` whose results nothing keeps: `(register!(); 1)`."""
-function discarded!(found::Base.IdSet{Any}, code::Code, home::Module, part::Expr, in_call::Bool)::Nothing
+"""
+    effects!(found, code, home, part)
+
+Add what `called!` adds for the calls in an assignment that can change other state: those whose
+results nothing keeps (`(register(); 1)`), and those of a function named `f!`.
+"""
+function effects!(found::Base.IdSet{Any}, code::Code, home::Module, part::Expr)::Nothing
     if defines(part) || part.head == :->
         return nothing
     elseif part.head == :block
-        foreach(argument -> called!(found, code, home, argument, in_call), part.args[1:(end - 1)])
+        foreach(argument -> called!(found, code, home, argument, false), part.args[1:(end - 1)])
+    elseif part.head == :call && endswith(string(first(part.args)), '!')
+        return called!(found, code, home, part, false)
     end
-    return foreach(argument -> discarded!(found, code, home, argument, in_call), part.args)
+    return foreach(argument -> effects!(found, code, home, argument), part.args)
 end
-discarded!(::Base.IdSet{Any}, ::Code, ::Module, @nospecialize(::Any), ::Bool)::Nothing = nothing
+effects!(::Base.IdSet{Any}, ::Code, ::Module, @nospecialize(::Any))::Nothing = nothing
 
 """
-    expansion(home, part)
+    own_macros!(found, code, home, part, writers)
 
-What the macro call `part` stands for in module `home`. When `home` lacks the macro, the
-statement belongs to another module of the file, and the arguments stand for themselves.
+Add the macros of the package that `part` invokes outside a definition, without those defined
+in the items `writers`. The code that a macro quotes follows from it (`mention!`).
 """
-function expansion(home::Module, part::Expr)::Vector{Any}
-    name = first(part.args)
-    owner = name isa Expr ? named_module(home, first(name.args)) : home
-    if owner === nothing || !(name isa GlobalRef || isdefined(owner, last_name(name)))
-        return part.args[3:end]
+function own_macros!(found::Base.IdSet{Any}, code::Code, home::Module, part::Expr, writers::AbstractSet{<:Integer})::Nothing
+    if defines(part)
+        return nothing
+    elseif part.head == :macrocall
+        invoked = resolved(home, first(part.args))
+        if invoked isa Function && in_code(code, parentmodule(invoked)) && !any(method -> -definition_number(code, method) in writers, methods(invoked))
+            mention_callable!(found, invoked)
+        end
     end
-    return Any[macroexpand(home, part; recursive = false)]
+    return foreach(argument -> own_macros!(found, code, home, argument, writers), part.args)
+end
+own_macros!(::Base.IdSet{Any}, ::Code, ::Module, @nospecialize(::Any), ::AbstractSet{<:Integer})::Nothing = nothing
+
+"""Macros of other packages whose code leaves nothing behind for a test: docstrings and precompile workloads."""
+const LOAD_FREE_MACROS = (Symbol("@doc"), Symbol("@compile_workload"), Symbol("@setup_workload"))
+
+"""Whether `part` runs none of the code that it names: `typeof(f)`, `precompile(f, types)`, or one of `LOAD_FREE_MACROS`."""
+function calls_nothing(code::Code, home::Module, part::Expr)::Bool
+    if part.head == :call
+        callee = resolved(home, first(part.args))
+        return callee === typeof || callee === precompile
+    elseif part.head == :macrocall
+        invoked = resolved(home, first(part.args))
+        return invoked isa Function && nameof(invoked) in LOAD_FREE_MACROS && !in_code(code, parentmodule(invoked))
+    end
+    return false
 end
 
-"""Calls and macros that run none of the code they name for a test: a type's name, compilation alone, and docstrings."""
-const LOAD_FREE = (:typeof, :precompile, Symbol("@doc"), Symbol("@compile_workload"), Symbol("@setup_workload"))
-
-"""The name that a call or a macro call invokes, without its module; `nothing` for a computed callee."""
-last_name(name::Symbol)::Symbol = name
-last_name(name::GlobalRef)::Symbol = name.name
-last_name(name::Expr)::Union{Nothing, Symbol} = name.head == :. && last(name.args) isa QuoteNode ? last_name(last(name.args).value) : nothing
-last_name(@nospecialize(::Any))::Nothing = nothing
-
-"""The module that `part` (`Registry` or `Rules.Registry`) names in `home`, or `nothing`."""
-function named_module(home::Module, part::Symbol)::Union{Nothing, Module}
-    named = isdefined(home, part) ? getglobal(home, part) : nothing
-    return named isa Module ? named : nothing
+"""What `name` (`f`, `Registry.f`) stands for in module `home`; `nothing` for a name without a value and for other code."""
+resolved(home::Module, name::Symbol)::Any = isdefined(home, name) ? getglobal(home, name) : nothing
+resolved(::Module, name::GlobalRef)::Any = resolved(name.mod, name.name)
+function resolved(home::Module, name::Expr)::Any
+    owner = name.head == :. && last(name.args) isa QuoteNode ? resolved(home, first(name.args)) : nothing
+    return owner isa Module ? resolved(owner, last(name.args).value) : nothing
 end
-function named_module(home::Module, part::Expr)::Union{Nothing, Module}
-    owner = part.head == :. && last(part.args) isa QuoteNode ? named_module(home, first(part.args)) : nothing
-    return owner === nothing ? nothing : named_module(owner, last(part.args).value)
-end
-named_module(::Module, @nospecialize(::Any))::Nothing = nothing
+resolved(::Module, @nospecialize(::Any))::Nothing = nothing
 
 """Whether `part` defines a function, a macro or a type."""
 defines(part::Expr)::Bool = part.head in (:function, :macro, :struct, :abstract, :primitive) || (part.head == :(=) && has_arguments(first(part.args)))
@@ -494,6 +515,8 @@ end
 function mention!(found::Base.IdSet{Any}, code::Code, part::QuoteNode)::Nothing
     if part.value isa Symbol
         return mention!(found, code, GlobalRef(code.package, part.value))
+    elseif part.value isa Expr
+        return foreach(home -> called!(found, code, home, part.value, false), code.homes)
     end
     return mention_callable!(found, part.value)
 end

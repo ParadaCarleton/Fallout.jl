@@ -172,7 +172,8 @@ its time. `setups` are the modules of the shared test setups, and `world` is
   the setup's own code.
 - Every testset reaches what the package and its extensions run as they load: the `__init__`
   functions, and the functions that a top-level statement calls (`register_defaults!()`), also
-  inside a macro such as `@static`. Precompile workloads do not count.
+  inside a macro such as `@static`. Precompile workloads do not count. An assignment counts here
+  for the calls whose results it discards and for calls of a function named `f!`.
 - A function that no reached source names, for instance one read from a file, can be missed. Run
   the whole suite at intervals, and compare its failures with the selection.
 - With Revise, build the map after the run and before the next edit.

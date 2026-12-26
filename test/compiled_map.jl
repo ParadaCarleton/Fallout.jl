@@ -46,6 +46,10 @@ const DEFAULTS = Ref(0)
 register_defaults!() = (DEFAULTS[] = 1)
 register_defaults!()
 only_named() = 1
+deeper(x) = x
+other_box(x) = deeper(x)
+this_box(x) = x
+by_box(workers) = workers > 1000 ? other_box(Base.inferencebarrier(workers)) : this_box(workers)
 expanded_call!() = (DEFAULTS[] += 1)
 macro register_all()
     return :(expanded_call!())
@@ -53,6 +57,14 @@ end
 @register_all
 discarded_call!() = (DEFAULTS[] += 1)
 const READY = (discarded_call!(); true)
+assigned_call!() = (DEFAULTS[] += 1)
+const ASSIGNED = assigned_call!()
+const EXPANSIONS = Ref(0)
+macro counted()
+    EXPANSIONS[] += 1
+    return nothing
+end
+@counted
 only_compiled(x::Int) = x
 Base.precompile(only_compiled, (Int,))
 "A documented function."
@@ -64,8 +76,10 @@ static_call!() = (DEFAULTS[] += 1)
 end
 module Registry
 register!() = nothing
+precompile() = nothing
 end
 Registry.register!()
+Registry.precompile()
 struct Row
     rank::Int
 end
@@ -153,6 +167,9 @@ end
 @testitem "replaced" begin
     CompiledFixture.uses_helper()
 end
+@testitem "branch" begin
+    CompiledFixture.by_box(2)
+end
 @testitem "sorted" begin
     CompiledFixture.sort_rows()
 end
@@ -227,7 +244,7 @@ end
     map = read_map(joinpath(root, "maps", "map.toml"))
     reach(name::AbstractString)::Set{String} = get(map.testsets[name].functions, "src/CompiledFixture.jl", Set{String}())
     # Every testset runs after what the package and its inner modules run as they load.
-    first_run = Set(["__init__()", "initialize!()", "count_up!()", "register_defaults!()", "static_call!()", "register!()", "expanded_call!()", "discarded_call!()"])
+    first_run = Set(["__init__()", "initialize!()", "count_up!()", "register_defaults!()", "static_call!()", "register!()", "expanded_call!()", "discarded_call!()", "assigned_call!()", "precompile()"])
     @test all(issubset(first_run, reach(name)) for (name, coverage) in map.testsets if coverage.status == "ok")
     @test setdiff(reach("plain"), first_run) == Set(["plain(x)", "nested(x)"])
     @test map.testsets["plain"].ms == 5
@@ -248,6 +265,8 @@ end
     @test !("default_handler()" in reach("table"))
     @test "helper()" in reach("replaced")
     @test any(startswith("Base.isless("), reach("sorted"))
+    # A branch that this machine did not take counts, with what it calls in turn.
+    @test issubset(["this_box(x)", "other_box(x)", "deeper(x)"], reach("branch"))
     # A definition, a precompile statement and a docstring call nothing as the package loads.
     @test isdisjoint(["only_named()", "only_compiled(x::Int)", "documented()"], reach("plain"))
     @test "choose_handler()" in reach("chosen")
@@ -265,7 +284,9 @@ end
     # No function of the source holds `macro_made`, so the map names the macro that wrote it.
     @test issubset(reach("made"), first_run)
     @test "made" in map.testsets["made"].names
-    @test isempty(map.testsets["plain"].names)
+    @test !("made" in map.testsets["plain"].names)
+    # The build runs no macro of the package again.
+    @test Base.invokelatest(getglobal, package, :EXPANSIONS)[] == 1
     @test map.testsets["failed"].status == "no-coverage"
     @test !any("unused(x)" in reach(name) for name in keys(map.testsets))
 
@@ -285,6 +306,8 @@ end
     macro_edit = select_testsets(root, map, map.commit, "")
     @test names_in(macro_edit) == ["failed", "made"]
     @test ("made" => "runs a method that a statement naming `made` wrote") in macro_edit.reasons
+    write_file(root, "src/CompiledFixture.jl", replace(source, ":(expanded_call!())" => ":(expanded_call!(); 1)"))
+    @test length(names_in(select_testsets(root, map, map.commit, ""))) == length(map.testsets)
     @test_throws "differs from commit" build(bodies)
     @test_throws "only a process that has run the suite" Fallout.refresh_map(root, map.commit; map = "maps/map.toml")
 end
