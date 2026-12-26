@@ -49,7 +49,15 @@ only_named() = 1
 deeper(x) = x
 other_box(x) = deeper(x)
 this_box(x) = x
-by_box(workers) = workers > 1000 ? other_box(Base.inferencebarrier(workers)) : this_box(workers)
+by_box(workers) = workers > 1000 ? Base.invokelatest(other_box, workers) : this_box(workers)
+macro define_and_run(name)
+    return esc(quote
+        \$name() = 3
+        run_beside!()
+    end)
+end
+run_beside!() = (DEFAULTS[] += 1)
+@define_and_run beside
 expanded_call!() = (DEFAULTS[] += 1)
 macro register_all()
     return :(expanded_call!())
@@ -170,6 +178,12 @@ end
 @testitem "branch" begin
     CompiledFixture.by_box(2)
 end
+@testitem "repeated" begin
+    CompiledFixture.plain(1)
+end
+@testitem "repeated" begin
+    CompiledFixture.nested(1)
+end
 @testitem "sorted" begin
     CompiledFixture.sort_rows()
 end
@@ -244,7 +258,7 @@ end
     map = read_map(joinpath(root, "maps", "map.toml"))
     reach(name::AbstractString)::Set{String} = get(map.testsets[name].functions, "src/CompiledFixture.jl", Set{String}())
     # Every testset runs after what the package and its inner modules run as they load.
-    first_run = Set(["__init__()", "initialize!()", "count_up!()", "register_defaults!()", "static_call!()", "register!()", "expanded_call!()", "discarded_call!()", "assigned_call!()", "precompile()"])
+    first_run = Set(["__init__()", "initialize!()", "count_up!()", "register_defaults!()", "static_call!()", "register!()", "expanded_call!()", "discarded_call!()", "assigned_call!()", "precompile()", "run_beside!()"])
     @test all(issubset(first_run, reach(name)) for (name, coverage) in map.testsets if coverage.status == "ok")
     @test setdiff(reach("plain"), first_run) == Set(["plain(x)", "nested(x)"])
     @test map.testsets["plain"].ms == 5
@@ -265,7 +279,9 @@ end
     @test !("default_handler()" in reach("table"))
     @test "helper()" in reach("replaced")
     @test any(startswith("Base.isless("), reach("sorted"))
+    @test map.testsets["repeated"].status == "no-coverage"
     # A branch that this machine did not take counts, with what it calls in turn.
+    @test isempty(collect(Base.specializations(only(methods(Base.invokelatest(getglobal, package, :other_box))))))
     @test issubset(["this_box(x)", "other_box(x)", "deeper(x)"], reach("branch"))
     # A definition, a precompile statement and a docstring call nothing as the package loads.
     @test isdisjoint(["only_named()", "only_compiled(x::Int)", "documented()"], reach("plain"))
@@ -284,7 +300,6 @@ end
     # No function of the source holds `macro_made`, so the map names the macro that wrote it.
     @test issubset(reach("made"), first_run)
     @test "made" in map.testsets["made"].names
-    @test !("made" in map.testsets["plain"].names)
     # The build runs no macro of the package again.
     @test Base.invokelatest(getglobal, package, :EXPANSIONS)[] == 1
     @test map.testsets["failed"].status == "no-coverage"
@@ -294,9 +309,9 @@ end
 
     source = read(joinpath(root, "src/CompiledFixture.jl"), String)
     write_file(root, "src/CompiledFixture.jl", replace(source, "task_body() = 7" => "task_body() = 8"))
-    @test names_in(select_testsets(root, map, map.commit, "")) == ["failed", "task"]
+    @test names_in(select_testsets(root, map, map.commit, "")) == ["failed", "repeated", "task"]
     write_file(root, "src/CompiledFixture.jl", replace(source, "overloaded(x::String) = 2" => "overloaded(x::String) = 5"))
-    @test names_in(select_testsets(root, map, map.commit, "")) == ["both", "failed"]
+    @test names_in(select_testsets(root, map, map.commit, "")) == ["both", "failed", "repeated"]
     write_file(root, "src/CompiledFixture.jl", replace(source, "left.rank < right.rank" => "left.rank <= right.rank"))
     order_edit = names_in(select_testsets(root, map, map.commit, ""))
     @test "sorted" in order_edit && !("plain" in order_edit)
@@ -304,7 +319,7 @@ end
     @test length(names_in(select_testsets(root, map, map.commit, ""))) == length(map.testsets)
     write_file(root, "src/CompiledFixture.jl", replace(source, ":(\$name() = 3)" => ":(\$name() = 4)"))
     macro_edit = select_testsets(root, map, map.commit, "")
-    @test names_in(macro_edit) == ["failed", "made"]
+    @test length(names_in(macro_edit)) == length(map.testsets)
     @test ("made" => "runs a method that a statement naming `made` wrote") in macro_edit.reasons
     write_file(root, "src/CompiledFixture.jl", replace(source, ":(expanded_call!())" => ":(expanded_call!(); 1)"))
     @test length(names_in(select_testsets(root, map, map.commit, ""))) == length(map.testsets)

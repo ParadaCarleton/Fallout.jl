@@ -124,16 +124,13 @@ end
 The callable types that a package runs as it loads, before every testset: its `__init__`
 functions, and what its top-level statements call (`register_defaults!()`). An assignment
 counts for the readers of its name (`load_mentions!`), so here only its calls with an effect
-count (`effects!`). A macro of the package counts unless it wrote a method: such a macro
-defines something. `code.found` must hold the package's methods (`MethodIndex`).
+count (`effects!`). A macro of the package counts too, since its code can call anything.
 """
 function load_calls(code::Code)::Base.IdSet{Any}
     found = Base.IdSet{Any}()
-    # A written method has the line of the macro's call or of the macro's own quoted code.
-    writers = Set(-number for (method, number) in code.found if number < 0 && !startswith(string(method.name), '@'))
     statements = [
-        (; located.item, parsed = Meta.parseall(located.item.text), defines = number in writers)
-            for (number, located) in enumerate(code.items) if located.item.kind in (:binding, :other) && !declaration(located.item)
+        (; located.item, parsed = Meta.parseall(located.item.text))
+            for located in code.items if located.item.kind in (:binding, :other) && !declaration(located.item)
     ]
     for home in code.homes
         path = String.(collect(fullname(home)))
@@ -143,9 +140,7 @@ function load_calls(code::Code)::Base.IdSet{Any}
             else
                 called!(found, code, home, statement.parsed, false)
             end
-            if !statement.defines
-                own_macros!(found, code, home, statement.parsed, writers)
-            end
+            own_macros!(found, code, home, statement.parsed)
         end
         if isdefined(home, :__init__)
             mention_callable!(found, getglobal(home, :__init__))
@@ -193,23 +188,23 @@ end
 effects!(::Base.IdSet{Any}, ::Code, ::Module, @nospecialize(::Any))::Nothing = nothing
 
 """
-    own_macros!(found, code, home, part, writers)
+    own_macros!(found, code, home, part)
 
-Add the macros of the package that `part` invokes outside a definition, without those defined
-in the items `writers`. The code that a macro quotes follows from it (`mention!`).
+Add the macros of the package that `part` invokes outside a definition. The code that a macro
+quotes follows from it (`mention!`).
 """
-function own_macros!(found::Base.IdSet{Any}, code::Code, home::Module, part::Expr, writers::AbstractSet{<:Integer})::Nothing
+function own_macros!(found::Base.IdSet{Any}, code::Code, home::Module, part::Expr)::Nothing
     if defines(part)
         return nothing
     elseif part.head == :macrocall
         invoked = resolved(home, first(part.args))
-        if invoked isa Function && in_code(code, parentmodule(invoked)) && !any(method -> -definition_number(code, method) in writers, methods(invoked))
+        if invoked isa Function && in_code(code, parentmodule(invoked))
             mention_callable!(found, invoked)
         end
     end
-    return foreach(argument -> own_macros!(found, code, home, argument, writers), part.args)
+    return foreach(argument -> own_macros!(found, code, home, argument), part.args)
 end
-own_macros!(::Base.IdSet{Any}, ::Code, ::Module, @nospecialize(::Any), ::AbstractSet{<:Integer})::Nothing = nothing
+own_macros!(::Base.IdSet{Any}, ::Code, ::Module, @nospecialize(::Any))::Nothing = nothing
 
 """Macros of other packages whose code leaves nothing behind for a test: docstrings and precompile workloads."""
 const LOAD_FREE_MACROS = (Symbol("@doc"), Symbol("@compile_workload"), Symbol("@setup_workload"))
@@ -556,7 +551,7 @@ mention_callable!(::Base.IdSet{Any}, @nospecialize(::Any))::Nothing = nothing
 One node of the graph: a compiled method instance, or a callable type (`callable`).
 
 `edges` are the instances that Julia recorded calls to. A callable type's are the compiled
-tracked methods of it.
+tracked methods of it, or the method itself where nothing compiled it.
 
 `links` are the callable types that an instance's signature holds or its source names. A spawned
 task and a stored function leave no edge to their call. Neither does a call that Julia looks up
@@ -591,7 +586,7 @@ end
 function node_number!(graph::CodeGraph, queue::Vector{Any}, @nospecialize(target::Any))::Int
     return get!(graph.numbers, target) do
         push!(queue, target)
-        push!(graph.nodes, Node(!(target isa Core.MethodInstance), 0, Int[], Int[], Core.TypeName[], Core.TypeName[]))
+        push!(graph.nodes, Node(!(target isa Union{Core.MethodInstance, Method}), 0, Int[], Int[], Core.TypeName[], Core.TypeName[]))
         return length(graph.nodes)
     end
 end
@@ -646,16 +641,31 @@ function link!(graph::CodeGraph, queue::Vector{Any}, node::Node, found::Base.IdS
     return nothing
 end
 
-"""Give a callable type's node its edges: the compiled instances of the tracked methods that it can call."""
+"""
+Give a callable type's node its edges: the compiled instances of the tracked methods that it
+can call. A method without one ran on no testset here, but it can run on another machine, so
+the method itself stands for it.
+"""
 function connect!(graph::CodeGraph, queue::Vector{Any}, node::Node, @nospecialize(type::Any), ::Code, index::MethodIndex)::Nothing
     for method in methods_of(index, type)
+        compiled = false
         for instance in Base.specializations(method)
+            compiled = true
             if typeintersect(called_type(instance.specTypes), type) !== Union{}
                 push!(node.edges, node_number!(graph, queue, instance))
             end
         end
+        if !compiled
+            push!(node.edges, node_number!(graph, queue, method))
+        end
     end
     return nothing
+end
+
+"""Give the node of a method that nothing compiled its definition and the links that its source names."""
+function connect!(graph::CodeGraph, queue::Vector{Any}, node::Node, method::Method, code::Code, index::MethodIndex)::Nothing
+    node.definition = definition_number(code, method)
+    return link!(graph, queue, node, mentions(method, code), index)
 end
 
 """Give an instance's node its definition, edges and links."""
@@ -675,7 +685,7 @@ function connect!(graph::CodeGraph, queue::Vector{Any}, node::Node, instance::Co
             end
         end
     end
-    append!(node.edges, [node_number!(graph, queue, target) for target in Fallout.compiled_callees(instance, code.world)])
+    foreach(target -> push!(node.edges, node_number!(graph, queue, target)), Fallout.compiled_callees(instance, code.world))
     if in_code(code, method.module)
         link!(graph, queue, node, mentions(method, code), index)
     end
@@ -774,7 +784,8 @@ function build(
     setup_names = Set(String.(nameof.(setups)))
     used = Dict(entry.item.name => Symbol.(collect(intersect(entry.item.mentions, setup_names))) for entry in located if entry.item.kind == :testset)
     starts = Dict{String, Start}()
-    for (name, body) in bodies
+    # `bodies` holds one body of a repeated name, so no testset of that name has a known reach.
+    for (name, body) in Iterators.filter(entry -> count(==(first(entry)), names) == 1, bodies)
         instance = Base.method_instance(body, ())
         if instance === nothing || !isdefined(instance, :cache)
             error("testset ", name, " has not run in this process")
