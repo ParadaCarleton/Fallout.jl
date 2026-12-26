@@ -1,7 +1,8 @@
 """
-Builds a map from the code that a test run compiled: a process that has run a suite holds, for
-each testset, the compiled code of everything the testset called, with the edges that Julia
-keeps to invalidate it. The walk follows those edges, so a map costs no coverage run.
+Builds a map from the code that a test run compiled.
+A process that has run a suite holds the compiled code of everything that each testset called.
+Julia keeps the edges between compiled code to invalidate it.
+The walk follows those edges, so a map costs no coverage run.
 """
 module CompiledMap
 
@@ -21,18 +22,23 @@ function method_place(tracker::Module, method::Method)::Tuple{String, Int}
 end
 
 """
-The code whose reach a map records: the package under test with its extensions, and every module
-that is no loaded package (the tests, and the scripts they include). `setups` are the modules of
-the shared test setups. `loaded` holds, for each name that code at the top level of a file
-assigns, the identifiers in that code: it runs as its module loads, which leaves no edge.
-`found` keeps each method's `Definition` number: 0 outside the tracked files, -1 for one that no
-function of its file holds.
+The code whose reach a map records: the package under test with its extensions, and the modules
+of the tests and of the scripts that they include. `setups` are the modules of the shared test
+setups.
+
+`loaded` holds, for each name that code at the top level of a file assigns, the identifiers in
+that code. Such code runs as its module loads, which leaves no edge.
+
+`items` are the parsed items of the tracked files, and `files` the numbers of each file's items.
+`found` keeps where each method is written (`definition_number`).
 """
 struct Code
     package::Module
     modules::Vector{Module}
     setups::Vector{Module}
     loaded::Dict{Symbol, Set{String}}
+    items::Vector{Fallout.Located}
+    files::Dict{String, Vector{Int}}
     placements::StaticMap.Placements
     tracker::Union{Nothing, Module}
     found::IdDict{Method, Int}
@@ -50,7 +56,11 @@ function Code(
             end
         end
     end
-    return Code(package, package_modules(package), setups, loaded, placements, get(Base.loaded_modules, CODE_TRACKING, nothing), IdDict{Method, Int}())
+    files = Dict{String, Vector{Int}}()
+    for (number, located) in enumerate(items)
+        push!(get!(Vector{Int}, files, located.path), number)
+    end
+    return Code(package, package_modules(package), setups, loaded, items, files, placements, get(Base.loaded_modules, CODE_TRACKING, nothing), IdDict{Method, Int}())
 end
 
 """The package and its loaded extensions. Julia derives an extension's id from the id of its package."""
@@ -76,7 +86,7 @@ The tracked file that a method's `file` is. An image can hold the path of anothe
 it was built, so a path outside the root counts as the tracked file whose path it ends with.
 """
 function tracked_file(code::Code, file::AbstractString)::String
-    files = code.placements.files
+    files = code.files
     if isfile(file)
         path = Fallout.slashed(relpath(realpath(file), code.placements.root))
         if haskey(files, path)
@@ -88,7 +98,13 @@ function tracked_file(code::Code, file::AbstractString)::String
     return something(Iterators.peel(Iterators.filter(in(keys(files)), endings)), ("",))[1]
 end
 
-"""The number of the definition that `method` is; see `Code`."""
+"""
+    definition_number(code, method)
+
+The number of the `Definition` that holds `method`, 0 outside the tracked files. A macro or a
+struct can write a method that no function of its file holds. Such a method has the number of
+the item at its line in `code.items`, negated.
+"""
 function definition_number(code::Code, method::Method)::Int
     return get!(code.found, method) do
         if !in_code(code, method.module)
@@ -99,7 +115,14 @@ function definition_number(code::Code, method::Method)::Int
         if isempty(path)
             return 0
         end
-        return StaticMap.place_at(code.placements.files[path], line)
+        if haskey(code.placements.files, path)
+            number = StaticMap.place_at(code.placements.files[path], line)
+            if number > 0
+                return number
+            end
+        end
+        holder = findfirst(number -> code.items[number].item.first <= line <= code.items[number].item.last, code.files[path])
+        return holder === nothing ? 0 : -code.files[path][holder]
     end
 end
 
@@ -121,6 +144,13 @@ function called_type(@nospecialize(signature::Type))::Any
     return Base.rewrap_unionall(Base.unwrapva(parameters[callable_place(parameters)]), signature)
 end
 
+if isdefined(Base, :type_parameter)
+    """The type `X` of a type `Type{X}`."""
+    built_type(@nospecialize(type::Any))::Any = Base.type_parameter(type)
+else
+    built_type(@nospecialize(type::Any))::Any = first(type.parameters)
+end
+
 """The type that calls of `type`'s constructors have. An abstract type stands for its own alone, not for its subtypes'."""
 function constructor_type(@nospecialize(type::Type))::Type
     if isabstracttype(type)
@@ -136,7 +166,7 @@ function free_type(@nospecialize(type::Any))::Any
         return free_type(body.ub)
     end
     if Base.isType(body)
-        built = Base.unwrap_unionall(first(body.parameters))
+        built = Base.unwrap_unionall(built_type(body))
         return built isa DataType ? constructor_type(built.name.wrapper) : type
     end
     return body isa DataType ? body.name.wrapper : type
@@ -146,7 +176,7 @@ end
 function callable_names(@nospecialize(type::Any))::Vector{Core.TypeName}
     inner = Base.unwrap_unionall(type)
     if Base.isType(inner)
-        inner = Base.unwrap_unionall(first(inner.parameters))
+        inner = Base.unwrap_unionall(built_type(inner))
     end
     if inner isa TypeVar
         inner = Base.unwrap_unionall(inner.ub)
@@ -162,15 +192,16 @@ end
 """
 The tracked methods by the name of their callable's type. `general` holds those whose callable has
 no single name (`(f::F)(x) where F`). One index costs one visit of Julia's method table; a search
-of the table for each callable costs a visit each.
+of the table for each callable costs a visit each. `callable` keeps the answers of `is_callable`.
 """
 struct MethodIndex
     named::IdDict{Core.TypeName, Vector{Pair{Any, Method}}}
     general::Vector{Pair{Any, Method}}
+    callable::IdDict{Any, Bool}
 end
 
 function MethodIndex(code::Code)::MethodIndex
-    index = MethodIndex(IdDict{Core.TypeName, Vector{Pair{Any, Method}}}(), Pair{Any, Method}[])
+    index = MethodIndex(IdDict{Core.TypeName, Vector{Pair{Any, Method}}}(), Pair{Any, Method}[], IdDict{Any, Bool}())
     Base.visit(Core.methodtable) do method::Method
         if definition_number(code, method) != 0
             callable = called_type(method.sig)
@@ -191,6 +222,19 @@ function methods_of(index::MethodIndex, @nospecialize(type::Any))::Vector{Method
 end
 
 """
+    is_callable(index, type)
+
+Whether a value of type `type` can stand for a call: a function, or a value of a type that has
+tracked methods of its own. Constructors have a type of their own (`constructor_type`).
+"""
+function is_callable(index::MethodIndex, @nospecialize(type::Any))::Bool
+    if type === Function || type === Any || Base.isType(Base.unwrap_unionall(type))
+        return false
+    end
+    return type <: Function || get!(() -> !isempty(methods_of(index, type)), index.callable, type)
+end
+
+"""
     inner_types!(seen, type)
 
 Add every data type inside `type` to `seen`: itself, its parameters, and what a closure captures.
@@ -202,6 +246,8 @@ function inner_types!(seen::Base.IdSet{Any}, @nospecialize(type::Any))::Nothing
         inner_types!(seen, body.b)
     elseif body isa Core.TypeofVararg
         inner_types!(seen, Base.unwrapva(body))
+    elseif Base.isType(body)
+        inner_types!(seen, built_type(body))
     elseif body isa DataType && !(body in seen)
         push!(seen, body)
         foreach(inner -> inner_types!(seen, inner), body.parameters)
@@ -236,28 +282,40 @@ function mention!(found::Base.IdSet{Any}, code::Code, part::GlobalRef)::Nothing
         named = getglobal(part.mod, part.name)
         mention_callable!(found, named)
         if !(named isa Union{Function, Type, Module}) && in_code(code, part.mod)
-            load_mentions!(found, code, part.name)
+            push!(found, typeof(named))
+            load_mentions!(found, code, part.mod, part.name)
         end
     end
     return nothing
 end
 
 """
-    load_mentions!(found, code, name)
+    load_mentions!(found, code, home, name)
 
-Add the callable types named by the code that assigns `name` as a module loads, through the
-other names of that kind that it uses.
+Add the callable types named by the code that assigns `name` of module `home` as the module
+loads, through the other names of that kind that it uses. Each name is read in the module that
+owns the assignment, and in the modules that the assignment names (`Rules.make()`).
 """
-function load_mentions!(found::Base.IdSet{Any}, code::Code, name::Symbol)::Nothing
-    seen, queue = Set{Symbol}([name]), [name]
+function load_mentions!(found::Base.IdSet{Any}, code::Code, home::Module, name::Symbol)::Nothing
+    first_binding = (Base.binding_module(home, name), name)
+    seen, queue = Set{Tuple{Module, Symbol}}([first_binding]), [first_binding]
     while !isempty(queue)
-        for identifier in Symbol.(get(Set{String}, code.loaded, pop!(queue)))
-            for home in Iterators.filter(home -> isdefined(home, identifier), vcat(code.modules, code.setups))
-                mention_callable!(found, getglobal(home, identifier))
-            end
-            if haskey(code.loaded, identifier) && !(identifier in seen)
-                push!(seen, identifier)
-                push!(queue, identifier)
+        owner, assigned = pop!(queue)
+        identifiers = Symbol.(collect(get(Set{String}, code.loaded, assigned)))
+        places = [owner]
+        for place in places, identifier in Iterators.filter(identifier -> isdefined(place, identifier), identifiers)
+            named = getglobal(place, identifier)
+            mention_callable!(found, named)
+            if named isa Module
+                if in_code(code, named) && !(named in places)
+                    push!(places, named)
+                end
+            elseif haskey(code.loaded, identifier)
+                next = (Base.binding_module(place, identifier), identifier)
+                if !(next in seen)
+                    push!(seen, next)
+                    push!(queue, next)
+                end
             end
         end
     end
@@ -275,7 +333,12 @@ end
 mention!(found::Base.IdSet{Any}, code::Code, part::Core.GotoIfNot)::Nothing = mention!(found, code, part.cond)
 mention!(::Base.IdSet{Any}, ::Code, @nospecialize(::Any))::Nothing = nothing
 
-"""Add the type of `callable`, when it is one. A closure's type stands for calls of the closure, any other type for its constructors."""
+"""
+    mention_callable!(found, callable)
+
+Add the types of the calls that `callable` stands for. A function has one. A type has its
+constructors, and the calls of its values: a value can wait in a table for a call without an edge.
+"""
 function mention_callable!(found::Base.IdSet{Any}, callable::Function)::Nothing
     if !(callable isa Union{Core.Builtin, Core.IntrinsicFunction})
         push!(found, typeof(callable))
@@ -286,7 +349,7 @@ function mention_callable!(found::Base.IdSet{Any}, @nospecialize(callable::Type)
     body = Base.unwrap_unionall(callable)
     if body isa DataType
         built = body.name.wrapper
-        push!(found, built <: Function && built !== Function ? built : constructor_type(built))
+        push!(found, built, constructor_type(built))
     end
     return nothing
 end
@@ -298,12 +361,17 @@ mention_callable!(::Base.IdSet{Any}, @nospecialize(::Any))::Nothing = nothing
 
 """
 One node of the graph: a compiled method instance, or a callable type (`callable`).
-`edges` are the instances that Julia recorded calls to; a callable type's are the compiled tracked
-methods of it. `links` are callable types: those in an instance's signature, since a spawned task
-or a stored function leaves no edge to its call, and those its source names without an edge, since
-Julia looks such a call up as it runs. `needs` holds the names of the function types in an
-instance's signature, and `makes` those its source names or creates: a run can make a call through
-a callable type only once it has each function the call `needs`.
+
+`edges` are the instances that Julia recorded calls to. A callable type's are the compiled
+tracked methods of it.
+
+`links` are the callable types that an instance's signature holds or its source names. A spawned
+task and a stored function leave no edge to their call. Neither does a call that Julia looks up
+as it runs, even beside a call of the same function that has an edge.
+
+`needs` holds the names of the function types in an instance's signature. `makes` holds those
+that its source names or creates. A run can make a call through a callable type only once it has
+each function that the call `needs`.
 """
 mutable struct Node
     callable::Bool
@@ -342,10 +410,10 @@ function CodeGraph(starts::AbstractVector{Pair{Core.MethodInstance, Vector{Symbo
     for (start, named) in starts
         # The shared setups that a testset names ran as they loaded.
         found = Base.IdSet{Any}()
-        foreach(name -> load_mentions!(found, code, name), named)
-        node = graph.nodes[graph.numbers[start]]
-        append!(node.links, [node_number!(graph, queue, type) for type in found])
-        append!(node.makes, [described.name for described in Iterators.map(Base.unwrap_unionall, found) if described <: Function])
+        for setup in Iterators.filter(setup -> nameof(setup) in named, code.setups)
+            load_mentions!(found, code, setup, nameof(setup))
+        end
+        link!(graph, queue, graph.nodes[graph.numbers[start]], found, index)
     end
     follow!(graph, queue, code, index)
     # A function that no source names comes from generated code or a file's top level: ask nothing of it.
@@ -364,6 +432,20 @@ function follow!(graph::CodeGraph, queue::Vector{Any}, code::Code, index::Method
     return nothing
 end
 
+"""Link `node` to the callable types among those that its source names, `found`."""
+function link!(graph::CodeGraph, queue::Vector{Any}, node::Node, found::Base.IdSet{Any}, index::MethodIndex)::Nothing
+    for type in found
+        described = Base.unwrap_unionall(type)
+        if described <: Function
+            push!(node.makes, described.name)
+        end
+        if Base.isType(described) || is_callable(index, type)
+            push!(node.links, node_number!(graph, queue, type))
+        end
+    end
+    return nothing
+end
+
 """Give a callable type's node its edges: the compiled instances of the tracked methods that it can call."""
 function connect!(graph::CodeGraph, queue::Vector{Any}, node::Node, @nospecialize(type::Any), ::Code, index::MethodIndex)::Nothing
     for method in methods_of(index, type)
@@ -377,7 +459,7 @@ function connect!(graph::CodeGraph, queue::Vector{Any}, node::Node, @nospecializ
 end
 
 """Give an instance's node its definition, edges and links."""
-function connect!(graph::CodeGraph, queue::Vector{Any}, node::Node, instance::Core.MethodInstance, code::Code, ::MethodIndex)::Nothing
+function connect!(graph::CodeGraph, queue::Vector{Any}, node::Node, instance::Core.MethodInstance, code::Code, index::MethodIndex)::Nothing
     method = instance.def
     if !(method isa Method)
         return nothing
@@ -386,52 +468,27 @@ function connect!(graph::CodeGraph, queue::Vector{Any}, node::Node, instance::Co
     types = Base.IdSet{Any}()
     inner_types!(types, instance.specTypes)
     for type in types
-        if type <: Function && type !== Function
+        if is_callable(index, type)
             push!(node.links, node_number!(graph, queue, type))
-            push!(node.needs, type.name)
+            if type <: Function
+                push!(node.needs, type.name)
+            end
         end
     end
-    targets = edge_targets(instance)
-    append!(node.edges, [node_number!(graph, queue, target) for target in targets])
-    if node.definition != 0 || in_code(code, method.module)
-        resolved = Base.IdSet{Any}()
-        foreach(target -> target.def isa Method && push!(resolved, free_type(called_type(target.def.sig))), targets)
-        for type in mentions(method, code)
-            described = Base.unwrap_unionall(type)
-            if described <: Function
-                push!(node.makes, described.name)
-            end
-            if !(type in resolved)
-                push!(node.links, node_number!(graph, queue, type))
-            end
-        end
+    # Only code that is valid now counts.
+    append!(node.edges, [node_number!(graph, queue, target) for target in Fallout.compiled_callees(instance, Base.get_world_counter())])
+    if in_code(code, method.module)
+        link!(graph, queue, node, mentions(method, code), index)
     end
     return nothing
 end
 
-"""The instances that the compiled code of `instance` has edges to. Only code that is valid now counts."""
-function edge_targets(instance::Core.MethodInstance)::Vector{Core.MethodInstance}
-    targets, world = Core.MethodInstance[], Base.get_world_counter()
-    compiled = isdefined(instance, :cache) ? instance.cache : nothing
-    while compiled !== nothing
-        if compiled.max_world >= world && isdefined(compiled, :edges)
-            append!(targets, Iterators.filter(target -> target isa Core.MethodInstance, Iterators.map(edge_target, compiled.edges)))
-        end
-        compiled = isdefined(compiled, :next) ? compiled.next : nothing
-    end
-    return targets
-end
-
-"""The instance that an edge leads to; any other edge (a binding, a signature) is returned as it is."""
-edge_target(edge::Any)::Any = edge
-edge_target(edge::Core.CodeInstance)::Any = edge_target(edge.def)
-edge_target(edge::Core.ABIOverride)::Any = edge.def
-
 """
     reached(graph, start)
 
-The numbers of the tracked definitions that `start` reaches through edges and links. A callable
-type leads to an instance only once the code reached so far names every function it `needs`.
+The numbers of the tracked methods that `start` reaches through edges and links
+(`definition_number`). A callable type leads to an instance only once the code reached so far
+names every function it `needs`.
 """
 function reached(graph::CodeGraph, start::Core.MethodInstance)::Set{Int}
     first_node = graph.numbers[start]
@@ -455,7 +512,7 @@ function reached(graph::CodeGraph, start::Core.MethodInstance)::Set{Int}
     end
     while !isempty(queue)
         node = graph.nodes[pop!(queue)]
-        if node.definition > 0
+        if node.definition != 0
             push!(definitions, node.definition)
         end
         for name in node.makes
@@ -481,8 +538,11 @@ that failed or did not run: its reach is unknown, so the map gives it the status
 and `select` picks it after every Julia edit.
 
 `package` is the loaded package under test, and `setups` are the modules of the shared test
-setups. The other keywords are those of `fallout build`. The
-tree must match `commit`, and the process must have loaded this tree's code.
+setups. The other keywords are those of `fallout build`. A relative `map_path` starts at `root`.
+The tree must match `commit`, and the process must have loaded this tree's code.
+
+A testset's `names` are those that select it when a change touches them: the names of the
+statements (a macro call, a struct) that wrote a method it reaches.
 """
 function build(
         root::AbstractString, map_path::AbstractString, bodies::AbstractDict{String, <:Function};
@@ -519,11 +579,22 @@ function build(
     code = Code(package, setups, items, StaticMap.placements_of(root, definitions))
     graph = CodeGraph([start => used[name] for (name, start) in starts], code)
     walks = Dict(name => Threads.@spawn(reached(graph, start)) for (name, start) in starts)
+    offsets = StaticMap.source_offsets(definitions)
+    is_source = Set(source_files)
+    written = Dict(
+        name => Set{String}(
+            key for number in fetch(walk) if number < 0 && code.items[-number].path in is_source
+                for key in Fallout.binding_keys(code.items[-number].item)
+        ) for (name, walk) in walks
+    )
+    every_name = sort!(collect(reduce(union!, values(written); init = Set{String}())))
+    name_numbers = Dict(name => number for (number, name) in enumerate(every_name))
     testsets = Dict{String, Any}(
         name => Dict{String, Any}(
             "status" => haskey(walks, name) ? "ok" : "no-coverage",
             "ms" => get(milliseconds, name, 0),
-            "functions" => haskey(walks, name) ? StaticMap.function_positions(definitions, fetch(walks[name])) : Dict{String, Any}(),
+            "functions" => haskey(walks, name) ? StaticMap.function_positions(definitions, offsets, filter(>(0), fetch(walks[name]))) : Dict{String, Any}(),
+            "names" => Fallout.ranges_text(Int[name_numbers[key] for key in get(Set{String}, written, name)]),
         )
             for name in names
     )
@@ -534,10 +605,11 @@ function build(
         "environment" => Fallout.environment_digest(root, sources, project),
     )
     document = Dict{String, Any}(
-        "meta" => meta, "definitions" => StaticMap.definition_headers(definitions, source_files), "testsets" => testsets,
+        "meta" => meta, "names" => every_name, "definitions" => StaticMap.definition_headers(definitions, source_files), "testsets" => testsets,
     )
-    mkpath(dirname(map_path))
-    open(io -> TOML.print(io, document; sorted = true), map_path, "w")
+    path = joinpath(root, map_path)
+    mkpath(dirname(path))
+    open(io -> TOML.print(io, document; sorted = true), path, "w")
     return nothing
 end
 

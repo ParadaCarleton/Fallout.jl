@@ -280,17 +280,20 @@ function code_chain(code::Core.CodeInstance)::Vector{Core.CodeInstance}
 end
 
 """
-The method instances the compiled versions of `instance` call or folded into constants.
+    compiled_callees(instance, world)
+
+The method instances that the compiled versions of `instance` call or folded into constants.
 Julia keeps these edges to invalidate code, so they hold calls that leave no coverage.
+Versions that were invalid before `world` do not count.
 """
-function compiled_callees(instance::Core.MethodInstance)::Vector{Core.MethodInstance}
+function compiled_callees(instance::Core.MethodInstance, world::UInt)::Vector{Core.MethodInstance}
     if !isdefined(instance, :cache)
         return Core.MethodInstance[]
     end
     return [
         target
             for code in code_chain(instance.cache)
-            if isdefined(code, :edges)
+            if code.max_world >= world && isdefined(code, :edges)
             for edge in code.edges
             for target in edge_targets(edge)
     ]
@@ -306,7 +309,7 @@ function compiled_closure(
     end
     grown = union(seen, frontier)
     callees = Set{Core.MethodInstance}(
-        callee for instance in frontier for callee in compiled_callees(instance)
+        callee for instance in frontier for callee in compiled_callees(instance, typemin(UInt))
     )
     return compiled_closure(setdiff(callees, grown), grown)
 end

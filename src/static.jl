@@ -261,18 +261,31 @@ function definition_headers(definitions::AbstractVector{Definition}, source_file
     return Dict{String, Any}(file => String[definition.header for definition in definitions if definition.source && definition.file == file] for file in source_files)
 end
 
-"""The source functions among the definitions `numbers`, as a testset's `functions` in the map: positions in each file's headers."""
-function function_positions(definitions::AbstractVector{Definition}, numbers::AbstractSet{Int})::Dict{String, Any}
+"""The number of definitions before each source file's first source function."""
+function source_offsets(definitions::AbstractVector{Definition})::Dict{String, Int}
+    offsets = Dict{String, Int}()
+    for (number, definition) in enumerate(definitions)
+        if definition.source
+            get!(offsets, definition.file, number - 1)
+        end
+    end
+    return offsets
+end
+
+"""
+    function_positions(definitions, offsets, numbers)
+
+The source functions among the definitions `numbers`, as a testset's `functions` in the map:
+positions in each file's headers. `offsets` are those of `source_offsets`.
+"""
+function function_positions(definitions::AbstractVector{Definition}, offsets::AbstractDict{String, Int}, numbers::AbstractSet{Int})::Dict{String, Any}
     by_file = Dict{String, Vector{Int}}()
     for number in numbers
         if definitions[number].source
             push!(get!(Vector{Int}, by_file, definitions[number].file), number)
         end
     end
-    return Dict{String, Any}(
-        file => TIA.ranges_text(reached .- findfirst(definition -> definition.source && definition.file == file, definitions) .+ 1)
-            for (file, reached) in by_file
-    )
+    return Dict{String, Any}(file => TIA.ranges_text(reached .- offsets[file]) for (file, reached) in by_file)
 end
 
 """Build a Fallout map from reached source functions."""
@@ -281,12 +294,13 @@ function map_document(
         outcomes::AbstractDict{String, Tuple{String, Set{Int}}}, everything::AbstractSet{String},
     )::Dict{String, Any}
     every_source = Set(number for (number, definition) in enumerate(definitions) if definition.source)
+    offsets = source_offsets(definitions)
     testsets = Dict{String, Any}()
     for (name, (status, numbers)) in outcomes
         testsets[name] = Dict{String, Any}(
             "status" => status,
             "ms" => 0,
-            "functions" => function_positions(definitions, name in everything ? every_source : numbers),
+            "functions" => function_positions(definitions, offsets, name in everything ? every_source : numbers),
         )
     end
     return Dict{String, Any}(

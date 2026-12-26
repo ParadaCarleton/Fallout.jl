@@ -29,7 +29,23 @@ unused(x) = x
 macro made(name)
     return esc(:(\$name() = 3))
 end
-@made generated
+@made macro_made
+module Rules
+make_deep() = 4
+const DEEP = make_deep()
+read_deep() = DEEP
+end
+const OUTER = Rules.make_deep()
+read_outer() = OUTER
+struct Handler end
+(handler::Handler)(x) = x + 9
+const HANDLER = Handler()
+handled(x) = Base.invokelatest(HANDLER, x)
+overloaded(x::Int) = 1
+overloaded(x::String) = 2
+overloaded(x::Symbol) = 3
+overloaded(x::Float64) = 4
+both(x) = overloaded(1) + overloaded(x)
 end
 """
 
@@ -70,7 +86,19 @@ end
     CompiledFixture.from_table(Base.inferencebarrier(2))
 end
 @testitem "made" begin
-    CompiledFixture.generated()
+    CompiledFixture.macro_made()
+end
+@testitem "nested module" begin
+    CompiledFixture.Rules.read_deep()
+end
+@testitem "named module" begin
+    CompiledFixture.read_outer()
+end
+@testitem "handled" begin
+    CompiledFixture.handled(1)
+end
+@testitem "both" begin
+    CompiledFixture.both(Base.inferencebarrier("text"))
 end
 @testitem "failed" begin
     error()
@@ -112,15 +140,15 @@ end
         package, setups = [Base.invokelatest(getglobal, Main, :Shared)], milliseconds = Dict("plain" => 5), tests = "test", sources = ["src"], runner = "test/runtests.jl",
         project = ".", commit = String(strip(git_run(root, "rev-parse", "HEAD"))),
     )
-    map_path = joinpath(root, "maps", "map.toml")
-    build(chosen) = Base.invokelatest(Fallout.CompiledMap.build, root, map_path, chosen; options...)
+    build(chosen::Dict{String, Function})::Nothing = Base.invokelatest(Fallout.CompiledMap.build, root, "maps/map.toml", chosen; options...)
     @test_throws "has not run" build(bodies)
     foreach(Base.invokelatest, values(bodies))
-    @test_throws "no testset in test is called absent" build(Dict("absent" => bodies["plain"]))
+    @test_throws "no testset in test is called absent" build(Dict{String, Function}("absent" => bodies["plain"]))
     build(bodies)
 
-    map = read_map(map_path)
-    reach(name) = get(map.testsets[name].functions, "src/CompiledFixture.jl", Set{String}())
+    # A relative path starts at the root, as `select` reads it.
+    map = read_map(joinpath(root, "maps", "map.toml"))
+    reach(name::String)::Set{String} = get(map.testsets[name].functions, "src/CompiledFixture.jl", Set{String}())
     @test reach("plain") == Set(["plain(x)", "nested(x)"])
     @test map.testsets["plain"].ms == 5
     @test "keyed(x;scale=2)" in reach("keyed")
@@ -133,13 +161,26 @@ end
     @test issubset(["from_rules()", "make_rule()"], reach("loaded"))
     @test issubset(["from_table(x)", "stored(x)"], reach("table"))
     @test !("eager()" in reach("plain"))
+    @test "make_deep()" in reach("nested module")
+    @test "make_deep()" in reach("named module")
+    @test "(handler::Handler)(x)" in reach("handled")
+    @test !("(handler::Handler)(x)" in reach("plain"))
+    # The call with an edge does not hide the other one, which Julia looks up as it runs.
+    @test "overloaded(x::String)" in reach("both")
+    # No function of the source holds `macro_made`, so the map names the macro that wrote it.
     @test isempty(reach("made"))
+    @test "made" in map.testsets["made"].names
+    @test isempty(map.testsets["plain"].names)
     @test map.testsets["failed"].status == "no-coverage"
     @test !any("unused(x)" in reach(name) for name in keys(map.testsets))
 
     source = read(joinpath(root, "src/CompiledFixture.jl"), String)
     write_file(root, "src/CompiledFixture.jl", replace(source, "task_body() = 7" => "task_body() = 8"))
     @test names_in(select_testsets(root, map, map.commit, "")) == ["failed", "task"]
+    write_file(root, "src/CompiledFixture.jl", replace(source, ":(\$name() = 3)" => ":(\$name() = 4)"))
+    macro_edit = select_testsets(root, map, map.commit, "")
+    @test names_in(macro_edit) == ["failed", "made"]
+    @test ("made" => "runs a method that a statement naming `made` wrote") in macro_edit.reasons
     @test_throws "differs from commit" build(bodies)
     @test_throws "only a process that has run the suite" Fallout.refresh_map(root, map.commit; map = "maps/map.toml")
 end
@@ -149,7 +190,8 @@ end
     write_file(root, "pkg/src/a.jl", "f(x) = x\n")
     definition = Fallout.StaticMap.Definition("pkg/src/a.jl", "f(x)", 1, 1, true, "")
     placements = Fallout.StaticMap.placements_of(root, [definition])
-    code = Fallout.CompiledMap.Code(Fallout, Module[], Fallout.Located[], placements)
+    items = [Fallout.Located("pkg/src/a.jl", item) for item in Fallout.source_items("f(x) = x\n", "pkg/src/a.jl")]
+    code = Fallout.CompiledMap.Code(Fallout, Module[], items, placements)
     tracked_file = Fallout.CompiledMap.tracked_file
     @test tracked_file(code, joinpath(root, "pkg/src/a.jl")) == "pkg/src/a.jl"
     # An image names the checkout that it was built from.
@@ -182,5 +224,6 @@ end
     found = Base.IdSet{Any}()
     code = CompiledMap.Code(Fallout, Module[], Fallout.Located[], Fallout.StaticMap.placements_of(pwd(), Fallout.StaticMap.Definition[]))
     foreach(part -> CompiledMap.mention!(found, code, part), (QuoteNode(:git), QuoteNode(sin), Core.GotoIfNot(GlobalRef(Base, :cos), 1), Core.ReturnNode(GlobalRef(Core, :Int)), Core.ReturnNode(), GlobalRef(Core, :isa), GlobalRef(Fallout, :absent), 1))
-    @test found == Base.IdSet{Any}([typeof(Fallout.git), typeof(sin), typeof(cos), Type{<:Int}])
+    # A type stands for its constructors and for calls of its values.
+    @test found == Base.IdSet{Any}([typeof(Fallout.git), typeof(sin), typeof(cos), Int, Type{<:Int}])
 end

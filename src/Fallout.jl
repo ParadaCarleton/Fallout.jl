@@ -798,12 +798,14 @@ end
 """
 One testset's coverage: its status, wall time, and for each source file the signature
 headers of the functions it executed (a function counts as run when any of its lines,
-signature to `end`, ran).
+signature to `end`, ran). `names` are the names of the statements that wrote a method it ran,
+when no function in the source holds that method; only a map of compiled code has them.
 """
 struct TestsetCoverage
     status::String
     ms::Int
     functions::Dict{String, Set{String}}
+    names::Set{String}
 end
 
 """
@@ -854,7 +856,7 @@ function parse_ranges(text::AbstractString)::Vector{UnitRange{Int}}
     return [parse(Int, first(pair)):parse(Int, last(pair)) for pair in bounds]
 end
 
-"The headers at `positions` (as `ranges_text` writes them) of a file's function list."
+"The entries at `positions` (as `ranges_text` writes them) of a list in the map: a file's function headers, or its `names`."
 function headers_at(headers::AbstractVector{String}, positions::AbstractString)::Set{String}
     return Set(headers[position] for range in parse_ranges(positions) for position in range)
 end
@@ -872,6 +874,7 @@ function read_map(path::AbstractString)::CoverageMap
         String(file) => String[headers...]
             for (file, headers) in document["definitions"]
     )
+    names = String[get(document, "names", String[])...]
     testsets = Dict(
         String(name) => TestsetCoverage(
             entry["status"],
@@ -879,7 +882,8 @@ function read_map(path::AbstractString)::CoverageMap
             Dict(
                 String(file) => headers_at(definitions[file], positions)
                     for (file, positions) in entry["functions"]
-            )
+            ),
+            headers_at(names, get(entry, "names", "")),
         )
             for (name, entry) in document["testsets"]
     )
@@ -1388,7 +1392,8 @@ working tree when `target` is empty). Rules, in the order they appear in the rea
     any method of that name may now dispatch differently
   * mentions changed definition: a struct, type, const, global, macro or other non-function
     item changed, and the testset executed a function that mentions its name (or a name
-    defined by something that mentions it), or its own code mentions it
+    defined by something that mentions it), or a method that a statement naming it wrote, or
+    its own code mentions it
   * edited testset, new testset, changed test helper
   * names a changed file outside the sources (a fixture, a data file, a script): the testset, a
     helper it mentions, a script it names, or a function it executed holds the file's name
@@ -1881,6 +1886,12 @@ function select_deltas(
         )
     )
 
+    written_reasons = Pair{String, String}[
+        name => "runs a method that a statement naming `" * first(sort!(collect(intersect(coverage.names, source_names)))) * "` wrote"
+            for (name, coverage) in map.testsets
+            if !isdisjoint(coverage.names, source_names)
+    ]
+
     new_testsets = [located for located in new_tests if located.item.kind == :testset]
     edited = [
         item.name => string("edited testset (", describe_item(delta.path, item), ")")
@@ -1987,6 +1998,7 @@ function select_deltas(
         run_reasons,
         dispatch_reasons,
         mention_reasons,
+        written_reasons,
         edited,
         use_reasons,
         fixture_reasons,
