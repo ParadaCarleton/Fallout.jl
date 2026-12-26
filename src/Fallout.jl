@@ -203,15 +203,29 @@ const SETUP_MACROS = ("testsetup", "testmodule", "testsnippet")
 "The name of the macro that `node` calls, without its `@`."
 called_macro(node::JS.SyntaxNode)::String = String(lstrip(JS.sourcetext(first(JS.children(node))), '@'))
 
-"The name of the shared test setup that `node` defines; empty when it defines none."
-function setup_name(node::JS.SyntaxNode)::String
-    if called_macro(node) in SETUP_MACROS
-        arguments = JS.children(node)[2:end]
-        holder = JS.kind(first(arguments)) == K"module" ? JS.children(first(arguments)) : arguments
-        return String(JS.sourcetext(first(part for part in holder if JS.kind(part) == K"Identifier")))
-    end
-    return ""
+"Whether `node` is a call that defines a shared test setup."
+setup_call(node::JS.SyntaxNode)::Bool = JS.kind(node) == K"macrocall" && called_macro(node) in SETUP_MACROS
+
+"""
+    setup_items(node, scope)
+
+The items of the shared test setup that `node` defines: the definitions in its body, as if
+they stood at the top level of a test file. Its other code runs for every test that names the
+setup, so each such statement is a definition of the setup's name.
+"""
+function setup_items(node::JS.SyntaxNode, scope::AbstractString)::Vector{Item}
+    arguments = JS.children(node)[2:end]
+    parts = JS.kind(first(arguments)) == K"module" ? JS.children(first(arguments)) : arguments
+    name = String(JS.sourcetext(first(part for part in parts if JS.kind(part) == K"Identifier")))
+    inner = collect(Item, Iterators.flatten((node_items(part, 0:-1, scope) for part in JS.children(last(parts)))))
+    return [item.kind in (:other, :include) ? named_item(item, name) : item for item in inner]
 end
+
+"The nameless `item` as a definition of `name`."
+named_item(item::Item, name::AbstractString)::Item = Item(
+    :binding, name, [name], item.first, item.last, item.doc_first, item.doc_last,
+    item.mentions, item.includes, "", item.scope, item.text,
+)
 
 "The `@testset` and `@testitem` calls reachable from `node` through macro calls (`@changeprecision X @testset ...`)."
 function testset_nodes(node::JS.SyntaxNode)::Vector{JS.SyntaxNode}
@@ -320,11 +334,10 @@ function node_items(
         name = testset_name(first(found))
         return [build_item(node, (:testset, name, [name], ""), doc, scope)]
     end
+    if setup_call(node)
+        return setup_items(node, scope)
+    end
     if kind == K"macrocall"
-        setup = setup_name(node)
-        if !isempty(setup)
-            return [build_item(node, (:binding, setup, [setup], ""), doc, scope)]
-        end
         return [build_item(node, describe_core(unwrap_macro(node)), doc, scope)]
     end
     return [build_item(node, describe_core(node), doc, scope)]
@@ -869,9 +882,19 @@ const STATIC_MARKERS = Set(
     ]
 )
 
+"""
+An `include` of one file by its literal path in a package. The map holds what the file's
+functions run, and the item names the file, so this `pkgdir` or `pathof` is no scan.
+"""
+const NAMED_INCLUDE = r"\binclude\(\s*joinpath\((?:\s*dirname\()*\s*(?:pkgdir|pathof)\([^()]*\)[\s)]*(?:,\s*\"[^\"$]*\"\s*)+,?\s*\)\s*\)"
+
 "Whether `item` reads or analyses code: a marker name, or listing a module's names (`names(mod; all = true)`)."
 function static_item(item::Item)::Bool
-    return !isdisjoint(item.mentions, STATIC_MARKERS) ||
+    markers = intersect(item.mentions, STATIC_MARKERS)
+    if !isempty(markers) && issubset(markers, ("pkgdir", "pathof"))
+        return occursin(r"\b(?:pkgdir|pathof)\b", replace(item.text, NAMED_INCLUDE => ""))
+    end
+    return !isempty(markers) ||
         occursin(r"\bnames\([^()]*all\s*=\s*true", item.text)
 end
 
@@ -1146,8 +1169,8 @@ end
 """
     static_closure(names, binders)
 
-The names whose use reads or analyses code: `names` plus every name, not one of Base's,
-whose defining items are all static users. A name with one ordinary definition (a struct
+The test definitions whose use reads or analyses code: `names` plus every name, not one of
+Base's, whose defining items are all static users (`static_item` finds the markers). A name with one ordinary definition (a struct
 whose constructor method also reports a leak, a helper shared with ordinary tests) stays
 out, so ordinary testsets that use it are not taken for static analysis.
 """
@@ -1492,7 +1515,7 @@ function SelectionContext(
             for located in new_tests
             if located.item.kind in (:function, :binding, :other)
     ]
-    static_names = static_closure(copy(STATIC_MARKERS), test_binders)
+    static_names = static_closure(Set{String}(), test_binders)
     return SelectionContext(
         map, collect(Located, old_sources), collect(Located, new_tests),
         Dict{String, Set{String}}(suite_files), Set{String}(runnable), test_binders, static_names,

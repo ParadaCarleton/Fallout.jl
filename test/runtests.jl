@@ -651,6 +651,16 @@ end
     @test runner_arguments(false, ["x"]) == [retest_pattern(["x"])]
 end
 
+@testset "an include of one named file is no scan of the package" begin
+    scans(body) = Fallout.static_item(only(Fallout.source_items("@testset \"t\" begin\n    $body\nend\n", "t.jl")))
+    @test !scans("include(joinpath(pkgdir(P), \"scripts\", \"a.jl\"))")
+    @test !scans("include(joinpath(dirname(dirname(pathof(P))), \"a.jl\"))")
+    @test scans("read(joinpath(pkgdir(P), \"src\", \"P.jl\"), String)")
+    @test scans("include(joinpath(pkgdir(P), \"a.jl\")); pkgdir(P)")
+    @test scans("include(joinpath(pkgdir(P), \"\$name.jl\"))")
+    @test scans("include(joinpath(pkgdir(P), \"a.jl\")); readdir(\".\")")
+end
+
 """
 A repository whose suite is a directory of `@testitem`s, with a source that reads a data file
 and a script that a test item includes.
@@ -664,7 +674,7 @@ function test_item_fixture(root::AbstractString)::Nothing
     write_file(root, "data/unread.csv", "1\n")
     write_file(root, "scripts/inner.jl", "inner() = 1\n")
     write_file(root, "scripts/outer.jl", "include(\"inner.jl\")\n")
-    write_file(root, "test/setups.jl", "@testsetup module Shared\nvalue() = 1\nend\n@testmodule Lent begin\nlent() = 1\nend\n@testsnippet Snippet begin\nsnippet = 1\nend\n")
+    write_file(root, "test/setups.jl", "@testsetup module Shared\nusing Test\nvalue() = 1\nother() = 1\nend\n@testmodule Lent begin\nlent() = 1\nend\n@testsnippet Snippet begin\nsnippet = 1\nend\n")
     write_file(
         root,
         "test/a_tests.jl",
@@ -696,12 +706,15 @@ function test_item_fixture(root::AbstractString)::Nothing
         @testitem "script" begin
             include("../../scripts/outer.jl")
         end
+        @testitem "package script" begin
+            include(joinpath(pkgdir(P), "scripts", "outer.jl"))
+        end
         """,
     )
     git_run(root, "add", "-A")
     git_run(root, "commit", "-q", "-m", "base")
     commit = strip(git_run(root, "rev-parse", "HEAD"))
-    reached = ["f" => "1", "rows" => "2", "labels" => "3", "shared" => "", "lent" => "", "snippet" => "", "script" => ""]
+    reached = ["f" => "1", "rows" => "2", "labels" => "3", "shared" => "", "lent" => "", "snippet" => "", "script" => "", "package script" => ""]
     entries = [
         "[testsets.\"$name\"]\nstatus = \"ok\"\nms = 1\nfunctions = { \"src/P.jl\" = \"$positions\" }\n"
             for (name, positions) in reached
@@ -726,13 +739,15 @@ end
 @testset "test items of a directory are testsets, their setups are helpers" begin
     root = mktempdir()
     test_item_fixture(root)
-    every = ["f", "labels", "lent", "rows", "script", "shared", "snippet"]
+    every = ["f", "labels", "lent", "package script", "rows", "script", "shared", "snippet"]
     selected(path, old, new) = names_in(selected_after(root, path, old, new))
 
     @test selected("src/P.jl", "x + 1", "x + 2") == ["f"]
     @test selected("test/a_tests.jl", "P.f(1) == 2", "P.f(2) == 3") == ["f"]
     @test selected("test/a_tests.jl", "P.f(1) == 2", "P.f(1) == 2 # note") == String[]
     @test selected("test/setups.jl", "value() = 1", "value() = 2") == ["shared"]
+    @test selected("test/setups.jl", "other() = 1", "other() = 2") == String[]
+    @test selected("test/setups.jl", "using Test", "import Test") == ["shared"]
     @test selected("test/setups.jl", "lent() = 1", "lent() = 2") == ["lent"]
     @test selected("test/setups.jl", "snippet = 1", "snippet = 2") == ["snippet"]
 
@@ -759,16 +774,16 @@ end
     @test selected("data/rows.csv", "1", "2") == ["rows"]
     @test selected("data/labels.csv", "a", "b") == ["labels"]
     @test selected("data/unread.csv", "1", "2") == String[]
-    @test selected("scripts/outer.jl", "include", "Base.include") == ["script"]
+    @test selected("scripts/outer.jl", "include", "Base.include") == ["package script", "script"]
     # The test names `outer.jl`, which names `inner.jl`.
-    @test selected("scripts/inner.jl", "inner() = 1", "inner() = 2") == ["script"]
+    @test selected("scripts/inner.jl", "inner() = 1", "inner() = 2") == ["package script", "script"]
     @test selected("scripts/inner.jl", "inner() = 1", "inner() = 1 # note") == String[]
 
     # Between two commits, the names are read from the later one.
     before = read_map(joinpath(root, "map.toml"))
     write_file(root, "scripts/inner.jl", "inner() = 2\n")
     git_run(root, "commit", "-q", "-am", "inner")
-    @test names_in(select_testsets(root, before, before.commit, "HEAD")) == ["script"]
+    @test names_in(select_testsets(root, before, before.commit, "HEAD")) == ["package script", "script"]
 end
 
 @testset "environment files of the package and the runner's project select the full suite" begin
