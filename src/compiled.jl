@@ -194,7 +194,7 @@ Add the macros of the package that `part` invokes outside a definition. The code
 quotes follows from it (`mention!`).
 """
 function own_macros!(found::Base.IdSet{Any}, code::Code, home::Module, part::Expr)::Nothing
-    if defines(part)
+    if defines(part) || calls_nothing(code, home, part)
         return nothing
     elseif part.head == :macrocall
         invoked = resolved(home, first(part.args))
@@ -205,6 +205,18 @@ function own_macros!(found::Base.IdSet{Any}, code::Code, home::Module, part::Exp
     return foreach(argument -> own_macros!(found, code, home, argument), part.args)
 end
 own_macros!(::Base.IdSet{Any}, ::Code, ::Module, @nospecialize(::Any))::Nothing = nothing
+
+"""The callable types that the shared setup `setup` names or invokes as it loads. It runs before each testset that names it."""
+function setup_calls(code::Code, setup::Module)::Base.IdSet{Any}
+    found = Base.IdSet{Any}()
+    load_mentions!(found, code, setup, nameof(setup))
+    for located in code.items
+        if in_setup(located.item) && located.item.name == String(nameof(setup))
+            own_macros!(found, code, setup, Meta.parseall(located.item.text))
+        end
+    end
+    return found
+end
 
 """Macros of other packages whose code leaves nothing behind for a test: docstrings and precompile workloads."""
 const LOAD_FREE_MACROS = (Symbol("@doc"), Symbol("@compile_workload"), Symbol("@setup_workload"))
@@ -602,13 +614,11 @@ function CodeGraph(starts::AbstractVector{Start}, code::Code)::CodeGraph
     link!(graph, queue, graph.nodes[LOAD_NODE], load_calls(code), index)
     foreach(start -> node_number!(graph, queue, start.instance), starts)
     follow!(graph, queue, code, index)
-    for start in starts
-        # The shared setups that a testset names ran as they loaded.
-        found = Base.IdSet{Any}()
-        for setup in Iterators.filter(setup -> nameof(setup) in start.setups, code.setups)
-            load_mentions!(found, code, setup, nameof(setup))
+    called = [nameof(setup) => setup_calls(code, setup) for setup in code.setups]
+    for start in starts, (name, found) in called
+        if name in start.setups
+            link!(graph, queue, graph.nodes[graph.numbers[start.instance]], found, index)
         end
-        link!(graph, queue, graph.nodes[graph.numbers[start.instance]], found, index)
     end
     follow!(graph, queue, code, index)
     # A function that no source names comes from generated code or a file's top level: ask nothing of it.

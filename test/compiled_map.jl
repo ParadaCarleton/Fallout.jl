@@ -50,6 +50,17 @@ deeper(x) = x
 other_box(x) = deeper(x)
 this_box(x) = x
 by_box(workers) = workers > 1000 ? Base.invokelatest(other_box, workers) : this_box(workers)
+seed_fixture!() = (DEFAULTS[] += 1)
+macro seed_fixture()
+    return :(seed_fixture!())
+end
+only_precompiled() = 1
+macro in_workload()
+    return :(only_precompiled())
+end
+macro compile_workload(body)
+    return nothing
+end
 struct Tagged{Tag} end
 (tagged::Tagged)(x) = x
 const TAGGED_HERE, TAGGED_ELSEWHERE = Tagged{:here}(), Tagged{:elsewhere}()
@@ -137,6 +148,7 @@ const COMPILED_ITEMS = """
 using CompiledFixture
 through_setup() = CompiledFixture.plain(3)
 const READY = CompiledFixture.eager()
+CompiledFixture.@seed_fixture
 end
 @testitem "plain" begin
     CompiledFixture.nested(1)
@@ -280,7 +292,8 @@ end
     @test "(adder::Adder)(x)" in reach("callable")
     @test !("(adder::Adder)(x)" in reach("stored"))
     @test issubset(["run_all(xs,f::F)where{F}", "callback(x)"], reach("closure"))
-    @test issubset(["plain(x)", "eager()"], reach("setup"))
+    @test issubset(["plain(x)", "eager()", "seed_fixture!()"], reach("setup"))
+    @test !("seed_fixture!()" in reach("plain"))
     @test issubset(["from_rules()", "make_rule()"], reach("loaded"))
     @test issubset(["from_table(x)", "stored(x)"], reach("table"))
     @test !("eager()" in reach("plain"))
@@ -292,6 +305,20 @@ end
     @test any(startswith("Base.isless("), reach("sorted"))
     # Another testset compiled the method, but for another type of the callable.
     @test all("(tagged::Tagged)(x)" in reach(name) for name in ("tagged here", "tagged elsewhere"))
+    let path = "src/CompiledFixture.jl", CompiledMap = Fallout.CompiledMap
+        items = Fallout.source_items(COMPILED_PACKAGE, path)
+        definitions = Fallout.StaticMap.function_definitions(items, path, true)
+        code = Base.invokelatest(CompiledMap.Code, package, Module[], [Fallout.Located(path, item) for item in items], Fallout.StaticMap.placements_of(root, definitions), Base.get_world_counter())
+        index, graph, queue = CompiledMap.MethodIndex(code), CompiledMap.CodeGraph(IdDict{Any, Int}(), CompiledMap.Node[]), Any[]
+        function methods_reached(name::Symbol)::Int
+            tagged = typeof(Base.invokelatest(getglobal, package, name))
+            node = graph.nodes[CompiledMap.node_number!(graph, queue, tagged)]
+            CompiledMap.connect!(graph, queue, node, tagged, code, index)
+            return count(target -> target isa Method && graph.numbers[target] in node.edges, keys(graph.numbers))
+        end
+        @test methods_reached(:TAGGED_HERE) == 0
+        @test methods_reached(:TAGGED_ELSEWHERE) == 1
+    end
     @test map.testsets["repeated"].status == "no-coverage"
     # A branch that this machine did not take counts, with what it calls in turn.
     @test isempty(collect(Base.specializations(only(methods(Base.invokelatest(getglobal, package, :other_box))))))
