@@ -1254,20 +1254,20 @@ ordinary tests share.
 """
 function static_closure(binders::AbstractVector{Located}, scripts::AbstractVector{<:AbstractString})::Set{String}
     ordinary = [binder.item for binder in binders if !static_user(binder.item, Set{String}(), scripts)]
-    names = Set{String}()
-    while true
-        taken = Set(Iterators.flatten(item.keys for item in ordinary))
-        grown = Set(
-            name for binder in binders for name in binder.item.keys
-                if !(name in taken) && !isdefined(Base, Symbol(name))
-        )
-        if grown == names
-            return names
-        end
+    names, grown = Set{String}(), analysis_names(binders, ordinary)
+    while grown != names
         names = grown
         filter!(item -> isdisjoint(item.mentions, names), ordinary)
+        grown = analysis_names(binders, ordinary)
     end
-    return
+    return names
+end
+
+"The names that `binders` define and no item of `ordinary` does, without Base's."
+function analysis_names(binders::AbstractVector{Located}, ordinary::AbstractVector{Item})::Set{String}
+    defined = Set{String}(name for binder in binders for name in binder.item.keys)
+    taken = Set{String}(name for item in ordinary for name in item.keys)
+    return filter!(name -> !isdefined(Base, Symbol(name)), setdiff!(defined, taken))
 end
 
 function describe_item(path::AbstractString, item::Item)::String
