@@ -406,6 +406,14 @@ Windows); where that is already `/` this changes nothing.
 """
 slashed(path::AbstractString)::String = replace(path, Base.Filesystem.path_separator => "/")
 
+"""
+    within(path, dir)
+
+Whether `path` lies in directory `dir`, both relative to the root and `/`-separated. The root
+itself is `.` or, as the folder of a file in it, empty.
+"""
+within(path::AbstractString, dir::AbstractString)::Bool = dir in ("", ".") || startswith(path, string(dir, "/"))
+
 "A path option in the form git reports paths: normalized, `/`-separated, no trailing `/` (`./test/` is `test`)."
 path_option(path::AbstractString)::String = String(rstrip(slashed(normpath(path)), '/'))
 
@@ -455,7 +463,7 @@ function suite_paths(
         [
             path
                 for path in found
-                if startswith(path, string(dir, "/")) && occursin(Regex(pattern), basename(path))
+                if within(path, dir) && occursin(Regex(pattern), basename(path))
         ]
     )
 end
@@ -548,27 +556,69 @@ relpath_slash(path::AbstractString, dir::AbstractString)::String = String(
 )
 
 """
-    test_items(snapshot, tests, suites, suite_pattern)
+Where a suite's testsets are, by `kind`:
 
-The test items the map knows: the suites under `suites` when it is set, else the items of the
-entry file `tests` and the files it includes. When `tests` is a directory, a suite of
-`@testitem`s, they are the items of every `.jl` file in it.
+  * `:entry`: the `@testset`s of the entry file `tests` and of the files it includes
+  * `:items`: the `@testitem`s in the `.jl` files of the directory `tests`
+  * `:suites`: the files of the directory `suites` whose name matches `suite_pattern`, each a testset
 """
-function test_items(
-        snapshot::Snapshot,
+struct Layout
+    kind::Symbol
+    tests::String
+    suites::String
+    suite_pattern::String
+end
+
+"The layout that the options of a build in `root` describe."
+function Layout(
+        root::AbstractString;
         tests::AbstractString,
         suites::AbstractString,
         suite_pattern::AbstractString,
-    )::Vector{Located}
+    )::Layout
     if !isempty(suites)
-        return suite_items(snapshot, suites, suite_pattern)
+        return Layout(:suites, tests, suites, suite_pattern)
     end
-    if endswith(tests, ".jl")
-        return located_items(snapshot, tests)
+    return Layout(isdir(joinpath(root, tests)) ? :items : :entry, tests, suites, suite_pattern)
+end
+
+"The layout that a map's `meta` records. Maps from before `layout` have an entry file or suites."
+function Layout(meta::AbstractDict)::Layout
+    suites = get(meta, "suites", "")
+    kind = get(meta, "layout", isempty(suites) ? "entry" : "suites")
+    return Layout(Symbol(kind), meta["tests"], suites, get(meta, "suite_pattern", DEFAULT_SUITE_PATTERN))
+end
+
+"The entries of a map's `meta` that `Layout(meta)` reads."
+layout_meta(layout::Layout)::Dict{String, Any} = Dict{String, Any}(
+    "layout" => String(layout.kind), "tests" => layout.tests,
+    "suites" => layout.suites, "suite_pattern" => layout.suite_pattern,
+)
+
+"The directory that holds the tests."
+function tests_directory(layout::Layout)::String
+    if layout.kind == :suites
+        return layout.suites
     end
+    return layout.kind == :items ? layout.tests : dirname(layout.tests)
+end
+
+"Text that every file defining a test item or a shared test setup holds."
+const TEST_ITEM_TEXT = r"@test(?:item|setup|module|snippet)\b"
+
+"The test items of a snapshot, laid out as `layout` says."
+function test_items(snapshot::Snapshot, layout::Layout)::Vector{Located}
+    if layout.kind == :suites
+        return suite_items(snapshot, layout.suites, layout.suite_pattern)
+    end
+    if layout.kind == :entry
+        return located_items(snapshot, layout.tests)
+    end
+    # Any other file of the directory (a script, a fixture that does not parse) is one its readers name.
+    texts = [path => read_file(snapshot, path) for path in snapshot_source_files(snapshot, [layout.tests])]
     return Located[
-        Located(path, item) for path in snapshot_source_files(snapshot, [tests])
-            for item in source_items(read_file(snapshot, path), label(snapshot, path))
+        Located(path, item) for (path, text) in texts if occursin(TEST_ITEM_TEXT, text)
+            for item in source_items(text, label(snapshot, path))
     ]
 end
 
@@ -710,7 +760,7 @@ function source_files(
             path
                 for path in keys(tree_blobs(root, revision))
                 if endswith(path, ".jl") &&
-                any(startswith(path, string(dir, "/")) for dir in sources)
+                any(within(path, dir) for dir in sources)
         ]
     )
 end
@@ -734,20 +784,17 @@ end
 A coverage map. `definitions` lists each source file's function headers at `commit`, in
 file order, and a testset's coverage names functions by their position in that list.
 `project` is the Julia project the runner runs in, relative to the root.
-`suites` is the directory whose files matching `suite_pattern` are the testsets (empty when
-the testsets are the `@testset`s of `tests`). A
+`layout` says where the testsets are. A
 function is known by its file and its signature header without whitespace, so methods
 sharing a name are told apart by their arguments, and an edit elsewhere in the file
 leaves the identity alone.
 """
 struct CoverageMap
     commit::String
-    tests::String
+    layout::Layout
     sources::Vector{String}
     runner::String
     project::String
-    suites::String
-    suite_pattern::String
     definitions::Dict{String, Vector{String}}
     testsets::Dict{String, TestsetCoverage}
 end
@@ -812,16 +859,12 @@ function read_map(path::AbstractString)::CoverageMap
     )
     # Maps from before `--project` ran the runner in the root's project.
     project = get(meta, "project", ".")
-    suites = get(meta, "suites", "")
-    suite_pattern = get(meta, "suite_pattern", DEFAULT_SUITE_PATTERN)
     return CoverageMap(
         meta["commit"],
-        meta["tests"],
+        Layout(meta),
         String[meta["sources"]...],
         meta["runner"],
         project,
-        suites,
-        suite_pattern,
         definitions,
         testsets,
     )
@@ -1278,7 +1321,7 @@ function dependency_file(
         )
     )
     placed = dirname(path) in folders ||
-        any(startswith(path, string(dir, "/")) for dir in sources)
+        any(within(path, dir) for dir in sources)
     return named && placed
 end
 
@@ -1289,7 +1332,7 @@ function path_class(
         sources::AbstractVector{<:AbstractString},
     )::Symbol
     if !endswith(path, ".jl")
-        if startswith(path, string(test_dir, "/"))
+        if within(path, test_dir)
             return :fixture
         end
         return :ignored
@@ -1297,7 +1340,7 @@ function path_class(
     if path in test_paths
         return :test
     end
-    if any(startswith(path, string(dir, "/")) for dir in sources)
+    if any(within(path, dir) for dir in sources)
         return :source
     end
     return :other
@@ -1309,7 +1352,7 @@ end
 Select the map's testsets affected by the change from revision `base` to `target` (the
 working tree when `target` is empty). Rules, in the order they appear in the reasons:
 
-  * full suite: a `Project.toml` or `Manifest.toml` changed, an `__init__`, or with `suites` the runner
+  * full suite: a `Project.toml` or `Manifest.toml` changed, an `__init__`, or (unless the tests are an entry file) the runner
   * runs changed code: the testset executed a line of a function whose body changed
   * dispatch: a function's signatures were added, removed or edited, so any testset that ran
     any method of that name may now dispatch differently
@@ -1329,7 +1372,7 @@ function select_testsets(
     )::Selection
     set = change_set(root, map, base, target)
     if !isempty(set.full)
-        return full_selection(set)
+        return full_selection(set, set.full)
     end
     context = selection_context(map, set.old_snapshot, set.new_snapshot, set.new_tests)
     return select_change_set(context, set)
@@ -1338,8 +1381,8 @@ end
 """
 The change from one tree to another as a selection reads it: the changed files, each with its
 class and (unless the change runs the full suite) its delta, both snapshots, the new tree's
-test items, the names of the changed files outside the sources and of the scripts that name
-them (`naming_files`), and the reasons the change runs the full suite.
+test items, the changed files outside the sources with the scripts that name them
+(`naming_files`), and the reasons the change runs the full suite.
 """
 struct ChangeSet
     changes::Vector{FileChange}
@@ -1352,22 +1395,20 @@ struct ChangeSet
     full::Vector{String}
 end
 
-"The directory that holds the tests: `suites` when it is set, else `tests` itself, or its folder when it is a file."
-function tests_directory(tests::AbstractString, suites::AbstractString)::String
-    if !isempty(suites)
-        return suites
-    end
-    return endswith(tests, ".jl") ? dirname(tests) : tests
-end
 
-"Why the source deltas of a change run the full suite: `__init__` runs when the package loads, before every testset."
+"""
+    load_reasons(deltas)
+
+Why the source deltas of a change run the full suite: `__init__` runs when the package loads,
+before every testset. A block can define it too (`@static if`), so any other item that names it counts.
+"""
 function load_reasons(deltas::AbstractVector{Delta})::Vector{String}
     return unique(
         [
             string(delta.path, " changed `__init__`: it runs before every testset")
                 for delta in deltas
                 for item in vcat(delta.old_hit, delta.new_hit)
-                if item.kind == :function && item.name == "__init__"
+                if item.kind == :function ? item.name == "__init__" : "__init__" in item.mentions
         ]
     )
 end
@@ -1382,56 +1423,55 @@ function change_set(
     changes = file_changes(root, base, target)
     old_snapshot = Snapshot(String(root), String(base))
     new_snapshot = Snapshot(String(root), String(target))
-    old_tests = test_items(old_snapshot, map.tests, map.suites, map.suite_pattern)
-    new_tests = test_items(new_snapshot, map.tests, map.suites, map.suite_pattern)
+    old_tests = test_items(old_snapshot, map.layout)
+    new_tests = test_items(new_snapshot, map.layout)
     test_paths = Set(
         vcat(
-            [map.tests],
+            map.layout.kind == :entry ? [map.layout.tests] : String[],
             [located.path for located in vcat(old_tests, new_tests)],
         )
     )
-    test_dir = tests_directory(map.tests, map.suites)
+    test_dir = tests_directory(map.layout)
     classes = [
         path_class(change.path, test_paths, test_dir, map.sources)
             for change in changes
     ]
     full = full_suite_reasons(changes, map.sources, map.project)
-    if !isempty(map.suites)
-        # The runner decides how every suite runs.
+    if map.layout.kind != :entry
+        # The runner decides how every suite or test item runs. An entry file can be its own runner.
         append!(
             full,
             [
-                string(change.path, " changed: the runner runs every suite")
+                string(change.path, " changed: the runner runs every testset")
                     for change in changes
                     if change.path == map.runner
             ],
         )
     end
     deltas = Union{Nothing, Delta}[
-        isempty(full) && class in (:source, :test, :other) ? file_delta(old_snapshot, new_snapshot, change) : nothing
+        isempty(full) && class in (:source, :test) ? file_delta(old_snapshot, new_snapshot, change) : nothing
             for (change, class) in zip(changes, classes)
     ]
-    append!(full, load_reasons(Delta[delta for (delta, class) in zip(deltas, classes) if class == :source && delta !== nothing]))
     files = String[]
     if isempty(full)
         direct = [
-            basename(change.path) for (change, class, delta) in zip(changes, classes, deltas)
-                if class != :source && (delta === nothing || touched(delta))
+            change.path for (change, class, delta) in zip(changes, classes, deltas)
+                if class != :source && (delta === nothing ? changes_content(old_snapshot, new_snapshot, change) : touched(delta))
         ]
         files = naming_files(new_snapshot, map.sources, direct)
     end
     return ChangeSet(changes, classes, deltas, old_snapshot, new_snapshot, new_tests, files, full)
 end
 
-"The selection of a change set that runs the full suite: every runnable testset, for each reason."
-function full_selection(set::ChangeSet)::Selection
+"The selection of a change set that runs the full suite: every runnable testset, for each of the reasons `full`."
+function full_selection(set::ChangeSet, full::Vector{String})::Selection
     runnable = Set(located.item.name for located in set.new_tests if located.item.kind == :testset)
     everything = [
         name => "full suite: " * reason
             for name in sort(collect(runnable))
-            for reason in set.full
+            for reason in full
     ]
-    return Selection(everything, set.full, String[], String[], 0, String[])
+    return Selection(everything, full, String[], String[], 0, String[])
 end
 
 """
@@ -1457,8 +1497,8 @@ function selection_context(
     )
     runnable = Set(located.item.name for located in new_tests if located.item.kind == :testset)
     suites = Dict{String, Set{String}}()
-    if !isempty(map.suites)
-        suites = suite_files(new_snapshot, map.suites, map.suite_pattern)
+    if map.layout.kind == :suites
+        suites = suite_files(new_snapshot, map.layout.suites, map.layout.suite_pattern)
     end
     return SelectionContext(map, old_sources, new_tests, suites, runnable)
 end
@@ -1483,7 +1523,7 @@ function snapshot_source_files(
             String(path)
                 for path in split(listing, '\n'; keepempty = false)
                 if endswith(path, ".jl") && isfile(joinpath(snapshot.root, path)) &&
-                any(startswith(path, string(dir, "/")) for dir in sources)
+                any(within(path, dir) for dir in sources)
         )
     )
 end
@@ -1526,34 +1566,84 @@ end
 touched(delta::Delta)::Bool = !isempty(delta.old_hit) || !isempty(delta.new_hit)
 
 """
+    changes_content(old_snapshot, new_snapshot, change)
+
+Whether a change to a file outside the sources and tests can matter to its readers. A script
+whose code stays the same cannot. A file that does not parse as Julia counts as data.
+"""
+function changes_content(old_snapshot::Snapshot, new_snapshot::Snapshot, change::FileChange)::Bool
+    if change.status != :modified || !endswith(change.path, ".jl")
+        return true
+    end
+    texts = (read_file(old_snapshot, change.path), read_file(new_snapshot, change.path))
+    return !all(parses, texts) || touched(file_delta(old_snapshot, new_snapshot, change))
+end
+
+"Whether `text` parses as Julia."
+function parses(text::AbstractString)::Bool
+    stream = JS.ParseStream(text)
+    JS.parse!(stream; rule = :all)
+    return !JS.any_error(stream)
+end
+
+"""
+    names_file(text, path)
+
+Whether `text` holds the name of the file `path`. A folder written before the name
+(`data/a.csv`) must be the file's own, unless it is relative (`..`) or computed (`\$dir/a.csv`).
+"""
+function names_file(text::AbstractString, path::AbstractString)::Bool
+    name = basename(path)
+    if !occursin(name, text)
+        return false
+    end
+    folder = basename(dirname(path))
+    own = isempty(folder) ? "" : "\\Q$folder\\E|"
+    return occursin(Regex("(?:(?<![\\w./-])|(?<![\\w.-])(?:$(own)\\.\\.?|\\\$\\w+)/|[^\\w./-]/)\\Q$name\\E(?!\\w)"), text)
+end
+
+"""
     naming_files(snapshot, sources, files)
 
-The file names `files`, and the name of each `.jl` file of `snapshot` outside the directories
-`sources` that names one of them, transitively: a script that includes a changed file, or
-reads it, changes with it.
+The paths `files`, and each `.jl` file of `snapshot` outside the directories `sources` that
+names one of them. This repeats for the files found: a script that includes or reads a
+changed file changes with it.
 """
 function naming_files(
         snapshot::Snapshot,
         sources::AbstractVector{<:AbstractString},
         files::AbstractVector{<:AbstractString},
     )::Vector{String}
-    outside = [string(":(exclude)", dir) for dir in sources]
     known = String[files...]
     fresh = known
     while !isempty(fresh)
-        patterns = collect(String, Iterators.flatten((("-e", file) for file in fresh)))
-        place = isempty(snapshot.revision) ? ["--untracked"] : String[]
-        revision = isempty(snapshot.revision) ? String[] : [snapshot.revision]
-        # `git grep` exits with 1 when nothing matches.
-        found = read(ignorestatus(`git -C $(snapshot.root) -c core.quotepath=off --no-pager grep $place -l -F $patterns $revision -- "*.jl" $outside`), String)
-        fresh = setdiff(unique(basename(line) for line in eachsplit(found, '\n'; keepempty = false)), known)
-        append!(known, fresh)
+        candidates = setdiff(files_holding(snapshot, unique(basename.(fresh))), known)
+        fresh = [
+            path for path in candidates
+                if !any(within(path, dir) for dir in sources) &&
+                any(file -> names_file(read_file(snapshot, path), file), fresh)
+        ]
+        known = vcat(known, fresh)
     end
     return known
 end
 
+"The `.jl` files of `snapshot` that hold any of `texts`."
+function files_holding(snapshot::Snapshot, texts::AbstractVector{<:AbstractString})::Vector{String}
+    patterns = collect(String, Iterators.flatten((("-e", text) for text in texts)))
+    place = isempty(snapshot.revision) ? ["--untracked"] : [snapshot.revision]
+    output = IOBuffer()
+    search = run(pipeline(ignorestatus(`git -C $(snapshot.root) -c core.quotepath=off --no-pager grep -l -F $patterns $place -- "*.jl"`); stdout = output))
+    # `git grep` exits with 1 when nothing matches.
+    if search.exitcode > 1
+        error("git grep failed in ", snapshot.root, " with exit code ", search.exitcode)
+    end
+    prefix = isempty(snapshot.revision) ? "" : string(snapshot.revision, ":")
+    return [String(chopprefix(line, prefix)) for line in eachsplit(String(take!(output)), '\n'; keepempty = false)]
+end
+
 """
-The selection of a change set that does not run the full suite. With `edit`, the change to its
+The selection of a change set with no reason of its own (`full`) to run the full suite. With `edit`, the change to its
 source file is replaced by `edit` (left out when `edited` is false: the file is as in the old
 tree).
 """
@@ -1571,6 +1661,10 @@ function select_change_set(
     if edit !== nothing && edited
         push!(source_deltas, edit)
     end
+    loaded = load_reasons(source_deltas)
+    if !isempty(loaded)
+        return full_selection(set, loaded)
+    end
     test_deltas = Delta[set.deltas[index] for index in kept if set.classes[index] == :test]
     any_jl = any(endswith(set.changes[index].path, ".jl") for index in kept) || (edit !== nothing && edited)
     return select_deltas(context, source_deltas, test_deltas, set.files, any_jl)
@@ -1580,7 +1674,7 @@ end
     select_deltas(context, source_deltas, test_deltas, files, any_jl)
 
 The selection for a change that is not a full-suite one, given its source and test deltas, the
-names of the other files it changes (`naming_files`), and whether it changes any `.jl` file. The rules are
+the other files it changes (`naming_files`), and whether it changes any `.jl` file. The rules are
 those of `select_testsets`.
 """
 function select_deltas(
@@ -1688,16 +1782,25 @@ function select_deltas(
     named_in_binding = [
         key
             for binder in source_binders
-            if any(occursin(file, binder.item.text) for file in files)
+            if any(names_file(binder.item.text, file) for file in files)
             for key in binding_keys(binder.item)
     ]
     source_names = name_closure(union(source_seeds, named_in_binding), source_binders)
+    # The package's load runs the files its sources include.
+    included = Pair{String, String}[
+        name => string("the package includes changed file `", file, "` (", describe_item(located.path, located.item), ")")
+            for located in old_sources
+            if located.item.kind == :include
+            for file in files
+            if names_file(located.item.text, file)
+            for name in keys(map.testsets)
+    ]
     file_reasons = Pair{String, String}[
         reason
             for located in old_sources
             if located.item.kind == :function
             for file in files
-            if occursin(file, located.item.text)
+            if names_file(located.item.text, file)
             for reason in by_coverage(map, located.path, located.item, string("runs `", located.item.name, "`, which names changed file `", file, "`"))
     ]
     mention_reasons = collect(
@@ -1725,16 +1828,16 @@ function select_deltas(
             for item in delta.new_hit
             if item.kind == :testset
     ]
-    if !isempty(map.suites)
+    if map.layout.kind == :suites
         # A suite is its whole file and the files it includes: a code change in any edits it.
-        files = context.suite_files
+        members = context.suite_files
         append!(
             edited,
             [
                 located.item.name => string("edited suite (", delta.path, ")")
                     for located in new_testsets
                     for delta in test_deltas
-                    if delta.path in files[located.item.name] &&
+                    if delta.path in members[located.item.name] &&
                     !isempty(vcat(delta.old_hit, delta.new_hit))
             ],
         )
@@ -1761,7 +1864,7 @@ function select_deltas(
                 (
                     binding_keys(binder.item)
                         for binder in test_binders
-                        if any(occursin(file, binder.item.text) for file in files)
+                        if any(names_file(binder.item.text, file) for file in files)
                 )
             )
         )
@@ -1805,7 +1908,7 @@ function select_deltas(
         located.item.name => "names changed file `" * file * "`"
             for located in new_testsets
             for file in files
-            if occursin(file, located.item.text)
+            if names_file(located.item.text, file)
     ]
     new_reasons = [
         located.item.name => NEW_TESTSET_REASON
@@ -1829,6 +1932,7 @@ function select_deltas(
         use_reasons,
         fixture_reasons,
         file_reasons,
+        included,
         new_reasons,
         static_reasons,
         weak_reasons,
@@ -1866,19 +1970,20 @@ function retest_pattern(names::AbstractVector{<:AbstractString})::String
     return string("^/(", join(("\\Q" * name * "\\E" for name in names), '|'), ")(/|\$)")
 end
 
-"""
-    runner_arguments(by_path, names)
+"A regex matching exactly the bare names `names`, as test-item runners match them (ReTestItems' `name`)."
+test_item_pattern(names::AbstractVector{<:AbstractString})::String = string("^(", join(("\\Q" * name * "\\E" for name in names), '|'), ")\$")
 
-The runner's arguments selecting the testsets `names`: the suite paths themselves when the
-testsets are suite files (`by_path`), else one ReTest regex.
 """
-function runner_arguments(by_path::Bool, names::AbstractVector{<:AbstractString})::Vector{
-        String,
-    }
-    if by_path
+    runner_arguments(layout, names)
+
+The runner's arguments selecting the testsets `names`: the suite paths themselves for suite
+files, one regex of bare names for test items, else one ReTest regex.
+"""
+function runner_arguments(layout::Layout, names::AbstractVector{<:AbstractString})::Vector{String}
+    if layout.kind == :suites
         return String[names...]
     end
-    return [retest_pattern(names)]
+    return [layout.kind == :items ? test_item_pattern(names) : retest_pattern(names)]
 end
 
 const NEW_TESTSET_REASON = "new testset, not in the map"
@@ -1982,18 +2087,11 @@ function select_edit(
     end
     new_items = source_items(text, path)
     if !isempty(selector.change.full)
-        return full_selection(selector.change)
+        return full_selection(selector.change, selector.change.full)
     end
     original = selector.texts[path]
     # The hunks come from git, as `select`'s do, then pass through the same item delta.
     delta = items_delta(path, selector.items[path], new_items, text_hunks(selector.root, original, text))
-    full = load_reasons([delta])
-    if !isempty(full)
-        change = selector.change
-        return full_selection(
-            ChangeSet(change.changes, change.classes, change.deltas, change.old_snapshot, change.new_snapshot, change.new_tests, change.files, full)
-        )
-    end
     edited = !(path in selector.present) || text != original
     return select_change_set(selector.context, selector.change, delta, edited)
 end
@@ -2134,7 +2232,7 @@ function lcov_files(
     return Dict(
         file => lines
             for (file, lines) in records
-            if !isempty(lines) && any(startswith(file, string(dir, "/")) for dir in sources)
+            if !isempty(lines) && any(within(file, dir) for dir in sources)
     )
 end
 
@@ -2147,7 +2245,7 @@ end
 
 """
 One testset's coverage run: a fresh Julia process running `runner` in `project` on the
-testset's name (its path when `by_path`, else a ReTest regex) with an LCOV tracefile of its
+testset's `runner_arguments` under `layout`, with an LCOV tracefile of its
 own, counting lines only under `covered` (an `@path` selector, so dependencies keep their
 package images). Julia 1.13 matches the selector
 against real paths: a path through a symlink counts nothing.
@@ -2156,7 +2254,7 @@ struct Worker
     root::String
     runner::String
     project::String
-    by_path::Bool
+    layout::Layout
     logs::String
     timeout::Int
     sources::Vector{String}
@@ -2209,7 +2307,7 @@ function (worker::Worker)(name::AbstractString)::Pair{String, Dict{String, Any}}
     # coverage-flagged process: distributed workers would start without the coverage flags).
     command = addenv(
         Cmd(
-            `$(Base.julia_cmd()) --project=$(joinpath(worker.root, worker.project)) --startup-file=no --threads=2 --code-coverage=@$(worker.covered) --code-coverage=$info $(joinpath(worker.root, worker.runner)) $(runner_arguments(worker.by_path, [name]))`;
+            `$(Base.julia_cmd()) --project=$(joinpath(worker.root, worker.project)) --startup-file=no --threads=2 --code-coverage=@$(worker.covered) --code-coverage=$info $(joinpath(worker.root, worker.runner)) $(runner_arguments(worker.layout, [name]))`;
             dir = worker.root,
         ),
         worker.environment...,
@@ -2292,24 +2390,9 @@ function build_map(
         names::Union{Nothing, AbstractVector{<:AbstractString}} = nothing,
         carried::AbstractDict{String, TestsetCoverage} = Dict{String, TestsetCoverage}(),
     )::Nothing
-    tests_dir = tests_directory(tests, suites)
-    uncommitted = [
-        change.path
-            for change in file_changes(root, commit, "")
-            if endswith(change.path, ".jl") ||
-            dependency_file(change.path, sources, project) ||
-            startswith(change.path, tests_dir * "/")
-    ]
-    if !isempty(uncommitted)
-        error(
-            "the working tree differs from commit ",
-            commit,
-            " in ",
-            join(uncommitted, ", "),
-            "; commit the changes first, since the map credits its coverage to that commit",
-        )
-    end
-    located = test_items(Snapshot(String(root), ""), tests, suites, suite_pattern)
+    layout = Layout(root; tests, suites, suite_pattern)
+    require_committed(root, commit, layout, sources, project)
+    located = test_items(Snapshot(String(root), ""), layout)
     testsets = [entry for entry in located if entry.item.kind == :testset]
     dynamic = [
         describe_item(entry.path, entry.item)
@@ -2382,7 +2465,7 @@ function build_map(
         String(root),
         String(runner),
         String(project),
-        !isempty(suites),
+        layout,
         logs,
         timeout,
         String[sources...],
@@ -2413,14 +2496,12 @@ function build_map(
     ]
     document = Dict{String, Any}(
         "meta" => Dict{String, Any}(
+            layout_meta(layout)...,
             "commit" => commit,
             "built" => string(Dates.now()),
             "julia" => string(VERSION),
-            "tests" => String(tests),
             "runner" => String(runner),
             "project" => String(project),
-            "suites" => String(suites),
-            "suite_pattern" => String(suite_pattern),
             "sources" => String[sources...],
             "environment" => environment_digest(root, sources, project),
         ),
@@ -2490,7 +2571,7 @@ function refresh_map(
         environment_digest(root, String[meta["sources"]...], project)
     builder_changed = haskey(meta, "static") &&
         get(meta, "builder_fingerprint", "") != StaticMap.builder_fingerprint()
-    if commit_exists(root, old_commit) && !code_changed(root, old_commit, meta) &&
+    if commit_exists(root, old_commit) && isempty(code_changes(root, old_commit, Layout(meta), String[meta["sources"]...], project)) &&
             !environment_changed && !builder_changed
         return String[]
     end
@@ -2499,7 +2580,7 @@ function refresh_map(
         return sort(collect(keys(read_map(map_path).testsets)))
     end
     old = read_map(map_path)
-    tests = test_items(Snapshot(root, ""), old.tests, old.suites, old.suite_pattern)
+    tests = test_items(Snapshot(root, ""), old.layout)
     current = Set(located.item.name for located in tests if located.item.kind == :testset)
     reached = current
     if !environment_changed && commit_exists(root, old.commit)
@@ -2517,9 +2598,9 @@ function refresh_map(
     build_map(
         root,
         map_path;
-        tests = old.tests,
-        suites = old.suites,
-        suite_pattern = old.suite_pattern,
+        old.layout.tests,
+        old.layout.suites,
+        old.layout.suite_pattern,
         sources = old.sources,
         runner = old.runner,
         project = old.project,
@@ -2542,19 +2623,53 @@ commit_exists(root::AbstractString, commit::AbstractString)::Bool = success(
 )
 
 """
-Whether a `.jl` file, an environment file, or a file under the tests directory differs between
-commit `base` and the working tree: what a map built at `base` (with `meta`) depends on.
+    code_changes(root, commit, layout, sources, project)
+
+The files that differ between `commit` and the working tree and that a map built at `commit`
+depends on: `.jl` files, environment files, files under the tests directory, and the files that
+the sources, the tests or a script they name hold the name of.
 """
-function code_changed(root::AbstractString, base::AbstractString, meta::AbstractDict)::Bool
-    sources = String[meta["sources"]...]
-    project = String(get(meta, "project", "."))
-    suites = String(get(meta, "suites", ""))
-    tests_dir = tests_directory(String(meta["tests"]), suites)
-    return any(
-        endswith(change.path, ".jl") || dependency_file(change.path, sources, project) ||
-            startswith(change.path, tests_dir * "/")
-            for change in file_changes(root, base, "")
+function code_changes(
+        root::AbstractString,
+        commit::AbstractString,
+        layout::Layout,
+        sources::AbstractVector{<:AbstractString},
+        project::AbstractString,
+    )::Vector{String}
+    paths = [change.path for change in file_changes(root, commit, "")]
+    known(path) = endswith(path, ".jl") || dependency_file(path, sources, project) || within(path, tests_directory(layout))
+    others = filter(!known, paths)
+    if isempty(others)
+        return paths
+    end
+    snapshot = Snapshot(String(root), "")
+    items = vcat(
+        test_items(snapshot, layout),
+        [Located(path, item) for path in snapshot_source_files(snapshot, sources) for item in items_at(snapshot, path, true)],
     )
+    named(files...) = any(names_file(located.item.text, file) for file in naming_files(snapshot, sources, [files...]) for located in items)
+    if !named(others...)
+        return filter(known, paths)
+    end
+    return filter(path -> known(path) || named(path), paths)
+end
+
+"Raise an error when the working tree differs from `commit` in a file that a map built there depends on."
+function require_committed(
+        root::AbstractString,
+        commit::AbstractString,
+        layout::Layout,
+        sources::AbstractVector{<:AbstractString},
+        project::AbstractString,
+    )::Nothing
+    uncommitted = code_changes(root, commit, layout, sources, project)
+    if !isempty(uncommitted)
+        error(
+            "the working tree differs from commit ", commit, " in ", join(uncommitted, ", "),
+            "; commit the changes first, since the map credits its coverage to that commit",
+        )
+    end
+    return nothing
 end
 
 """
@@ -2571,6 +2686,7 @@ function merge_maps(out::AbstractString, inputs::AbstractVector{<:AbstractString
             get(document["meta"], key, nothing) == get(reference["meta"], key, nothing)
                 for key in (
                     "commit",
+                    "layout",
                     "tests",
                     "runner",
                     "project",
@@ -2678,7 +2794,7 @@ function main(args::AbstractVector{<:AbstractString})::Nothing
     end
     if command == "--static-build"
         static_options = StaticMap.parse_options(args)
-        StaticMap.check_build_tree(static_options)
+        require_committed(root, static_options.commit, StaticMap.layout(static_options), static_options.sources, static_options.project)
         StaticMap.build(static_options)
         return nothing
     end
@@ -2773,8 +2889,8 @@ function select_command(
     selection = select_testsets(root, map, String(base), String(target))
     report(stdout, map, selection, base, target)
     names = sort(unique(first.(selection.reasons)))
-    arguments = runner_arguments(!isempty(map.suites), names)
-    if isempty(map.suites)
+    arguments = runner_arguments(map.layout, names)
+    if map.layout.kind != :suites
         println("pattern: ", only(arguments))
     end
     println(

@@ -53,6 +53,15 @@ struct Options
     progress_interval::Int
 end
 
+"""Where the options' testsets are: a static build reads the `@testset`s of an entry file."""
+function layout(options::Options)::TIA.Layout
+    found = TIA.Layout(options.root; options.tests, suites = "", suite_pattern = TIA.DEFAULT_SUITE_PATTERN)
+    if found.kind != :entry
+        error("--static needs a test entry file; ", options.tests, " is a directory: build its map with coverage")
+    end
+    return found
+end
+
 """The part of a tracked file that is not a testset: its functions, the identifiers each function mentions, its other items, and the code of each name its bindings define."""
 struct FileInventory
     path::String
@@ -280,14 +289,12 @@ function map_document(
     end
     return Dict{String, Any}(
         "meta" => Dict{String, Any}(
+            TIA.layout_meta(layout(options))...,
             "commit" => options.commit,
             "built" => string(Dates.now()),
             "julia" => string(VERSION),
-            "tests" => options.tests,
             "runner" => options.runner,
             "project" => options.project,
-            "suites" => "",
-            "suite_pattern" => TIA.DEFAULT_SUITE_PATTERN,
             "sources" => options.sources,
             "static" => mode_name(options.mode),
             "setup_file" => options.setup_file,
@@ -300,21 +307,6 @@ function map_document(
         "definitions" => headers,
         "testsets" => testsets,
     )
-end
-
-"""Reject source, environment, and test edits relative to the credited commit."""
-function check_build_tree(options::Options)::Nothing
-    tests_dir = dirname(options.tests)
-    uncommitted = String[
-        change.path for change in TIA.file_changes(options.root, options.commit, "")
-            if endswith(change.path, ".jl") ||
-            TIA.dependency_file(change.path, options.sources, options.project) ||
-            startswith(change.path, string(tests_dir, "/"))
-    ]
-    if !isempty(uncommitted)
-        error("the working tree differs from commit ", options.commit, " in ", join(uncommitted, ", "), "; commit the changes first, since the map credits its reach to that commit")
-    end
-    return nothing
 end
 
 """Source definitions, test bodies, and Salsa input hashes for a build."""

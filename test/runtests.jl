@@ -588,7 +588,7 @@ end
 @testset "suite files are testsets, run by path" begin
     root = mktempdir()
     suite_fixture(root)
-    @test read_map(joinpath(root, "map.toml")).suites == "test"
+    @test read_map(joinpath(root, "map.toml")).layout.suites == "test"
 
     @test names_in(selected_after(root, "src/P.jl", "x + 1", "x + 2")) == ["a/test_f.jl"]
     @test names_in(selected_after(root, "src/P.jl", "return 2x", "return 3x")) ==
@@ -646,9 +646,8 @@ end
     ) ==
         ["test_h.jl"]
 
-    @test runner_arguments(true, ["a/test_f.jl", "test_g.jl"]) ==
+    @test runner_arguments(map.layout, ["a/test_f.jl", "test_g.jl"]) ==
         ["a/test_f.jl", "test_g.jl"]
-    @test runner_arguments(false, ["x"]) == [retest_pattern(["x"])]
 end
 
 @testset "an include of one named file is no scan of the package" begin
@@ -660,6 +659,12 @@ end
     @test scans("include(joinpath(pkgdir(P), \"\$name.jl\"))")
     @test scans("include(joinpath(pkgdir(P), \"a.jl\")); readdir(\".\")")
 end
+
+"The names that `selected_after` selects in the repository `root`."
+struct SelectedIn <: Function
+    root::String
+end
+(selected::SelectedIn)(path::String, old::String, new::String)::Vector{String} = names_in(selected_after(selected.root, path, old, new))
 
 """
 A repository whose suite is a directory of `@testitem`s, with a source that reads a data file
@@ -674,6 +679,8 @@ function test_item_fixture(root::AbstractString)::Nothing
     write_file(root, "data/unread.csv", "1\n")
     write_file(root, "scripts/inner.jl", "inner() = 1\n")
     write_file(root, "scripts/outer.jl", "include(\"inner.jl\")\n")
+    write_file(root, "test/runtests.jl", "run_items() = nothing\n")
+    write_file(root, "test/syntax.jl", "f( = 1\n")
     write_file(root, "test/setups.jl", "@testsetup module Shared\nusing Test\nvalue() = 1\nother() = 1\nend\n@testmodule Lent begin\nlent() = 1\nend\n@testsnippet Snippet begin\nsnippet = 1\nend\n")
     write_file(
         root,
@@ -706,6 +713,9 @@ function test_item_fixture(root::AbstractString)::Nothing
         @testitem "script" begin
             include("../../scripts/outer.jl")
         end
+        @testitem "syntax" begin
+            @test_throws Meta.ParseError include("../syntax.jl")
+        end
         @testitem "package script" begin
             include(joinpath(pkgdir(P), "scripts", "outer.jl"))
         end
@@ -714,7 +724,7 @@ function test_item_fixture(root::AbstractString)::Nothing
     git_run(root, "add", "-A")
     git_run(root, "commit", "-q", "-m", "base")
     commit = strip(git_run(root, "rev-parse", "HEAD"))
-    reached = ["f" => "1", "rows" => "2", "labels" => "3", "shared" => "", "lent" => "", "snippet" => "", "script" => "", "package script" => ""]
+    reached = ["f" => "1", "rows" => "2", "labels" => "3", "shared" => "", "lent" => "", "snippet" => "", "script" => "", "package script" => "", "syntax" => ""]
     entries = [
         "[testsets.\"$name\"]\nstatus = \"ok\"\nms = 1\nfunctions = { \"src/P.jl\" = \"$positions\" }\n"
             for (name, positions) in reached
@@ -725,6 +735,7 @@ function test_item_fixture(root::AbstractString)::Nothing
         """
         [meta]
         commit = "$commit"
+        layout = "items"
         tests = "test"
         runner = "test/runtests.jl"
         sources = ["src"]
@@ -739,10 +750,11 @@ end
 @testset "test items of a directory are testsets, their setups are helpers" begin
     root = mktempdir()
     test_item_fixture(root)
-    every = ["f", "labels", "lent", "package script", "rows", "script", "shared", "snippet"]
-    selected(path, old, new) = names_in(selected_after(root, path, old, new))
+    every = ["f", "labels", "lent", "package script", "rows", "script", "shared", "snippet", "syntax"]
+    selected = SelectedIn(root)
 
     @test selected("src/P.jl", "x + 1", "x + 2") == ["f"]
+    @test selected("test/runtests.jl", "nothing", "missing") == every
     @test selected("test/a_tests.jl", "P.f(1) == 2", "P.f(2) == 3") == ["f"]
     @test selected("test/a_tests.jl", "P.f(1) == 2", "P.f(1) == 2 # note") == String[]
     @test selected("test/setups.jl", "value() = 1", "value() = 2") == ["shared"]
@@ -762,14 +774,21 @@ end
     @test any(occursin("`__init__`", reason) for reason in loading.full)
     selector = Fallout.EditSelector(root; map = "map.toml", build = false)
     source = read(joinpath(root, "src/P.jl"), String)
-    in_memory = Fallout.select_edit(selector, "src/P.jl", replace(source, "__init__() = nothing" => "__init__() = println()"))
-    @test names_in(in_memory) == every
+    changed = replace(source, "__init__() = nothing" => "__init__() = println()")
+    @test names_in(Fallout.select_edit(selector, "src/P.jl", changed)) == every
+    guarded = replace(source, "__init__() = nothing" => "@static if true\n    __init__() = nothing\nend")
+    @test names_in(Fallout.select_edit(selector, "src/P.jl", guarded)) == every
+    # The edit replaces the file, so one that restores it leaves nothing changed.
+    write_file(root, "src/P.jl", changed)
+    restored = Fallout.EditSelector(root; map = "map.toml", build = false)
+    @test names_in(Fallout.select_edit(restored, "src/P.jl", changed)) == every
+    @test isempty(names_in(Fallout.select_edit(restored, "src/P.jl", source)))
 end
 
 @testset "a changed file selects the tests whose code names it" begin
     root = mktempdir()
     test_item_fixture(root)
-    selected(path, old, new) = names_in(selected_after(root, path, old, new))
+    selected = SelectedIn(root)
 
     @test selected("data/rows.csv", "1", "2") == ["rows"]
     @test selected("data/labels.csv", "a", "b") == ["labels"]
@@ -779,11 +798,84 @@ end
     @test selected("scripts/inner.jl", "inner() = 1", "inner() = 2") == ["package script", "script"]
     @test selected("scripts/inner.jl", "inner() = 1", "inner() = 1 # note") == String[]
 
+    # A file that does not parse is data to the test that reads it.
+    @test selected("test/syntax.jl", "f( = 1", "f( = 2") == ["syntax"]
+    # The package loads what its sources include.
+    write_file(root, "src/P.jl", read(joinpath(root, "src/P.jl"), String) * "include(\"../scripts/loaded.jl\")\n")
+    write_file(root, "scripts/loaded.jl", "loaded() = 1\n")
+    git_run(root, "add", "-A")
+    git_run(root, "commit", "-q", "-m", "loaded")
+    commit = strip(git_run(root, "rev-parse", "HEAD"))
+    map_text = read(joinpath(root, "map.toml"), String)
+    write_file(root, "map.toml", replace(map_text, r"commit = \"\w+\"" => "commit = \"$commit\""))
+    @test length(selected("scripts/loaded.jl", "loaded() = 1", "loaded() = 2")) == 9
+
+    # A build or a refresh sees the same files.
+    layout, sources = read_map(joinpath(root, "map.toml")).layout, ["src"]
+    @test isempty(Fallout.code_changes(root, commit, layout, sources, "."))
+    write_file(root, "data/unread.csv", "2\n")
+    @test isempty(Fallout.code_changes(root, commit, layout, sources, "."))
+    write_file(root, "data/rows.csv", "2\n")
+    @test Fallout.code_changes(root, commit, layout, sources, ".") == ["data/rows.csv"]
+    @test_throws "differs from commit" Fallout.require_committed(root, commit, layout, sources, ".")
+    git_run(root, "checkout", "-q", "data")
+    git_run(root, "config", "grep.patternType", "absent")
+    @test_throws "git grep failed" Fallout.naming_files(Fallout.Snapshot(root, ""), sources, ["data/rows.csv"])
+    git_run(root, "config", "--unset", "grep.patternType")
+
     # Between two commits, the names are read from the later one.
     before = read_map(joinpath(root, "map.toml"))
     write_file(root, "scripts/inner.jl", "inner() = 2\n")
     git_run(root, "commit", "-q", "-am", "inner")
     @test names_in(select_testsets(root, before, before.commit, "HEAD")) == ["package script", "script"]
+end
+
+@testset "a file's name in code is matched with its folder" begin
+    names_file = Fallout.names_file
+    @test names_file("read(\"data/a.csv\")", "data/a.csv")
+    @test names_file("joinpath(root, \"data\", \"a.csv\")", "data/a.csv")
+    @test names_file("read(\"../data/a.csv\")", "data/a.csv")
+    @test names_file("read(\"./a.csv\")", "data/a.csv")
+    @test names_file("read(\"\$folder/a.csv\")", "data/a.csv")
+    @test names_file("read(\"\$(folder())/a.csv\")", "data/a.csv")
+    @test names_file("read(\"a.csv\")", "a.csv")
+    @test !names_file("read(\"archive/a.csv\")", "data/a.csv")
+    @test !names_file("read(\"data.csv\")", "data/a.csv")
+    @test !names_file("read(\"aa.csv\")", "data/a.csv")
+end
+
+"A runner that matches a regex against the bare names of the test items, as ReTestItems does."
+const ITEM_RUNNER = """
+using Test, P
+const PATTERN = Regex(only(ARGS))
+for file in ("a_tests.jl", "sub/b_tests.jl"), item in Meta.parseall(read(joinpath(@__DIR__, file), String)).args
+    Meta.isexpr(item, :macrocall) && occursin(PATTERN, item.args[3]) || continue
+    println("ran ", item.args[3])
+    Core.eval(Main, last(item.args))
+end
+"""
+
+@testset "a directory of test items is built and run by bare names" begin
+    root = mktempdir()
+    git_run(root, "init", "-q")
+    write_file(root, "Project.toml", "name = \"P\"\nuuid = \"f0000000-0000-4000-8000-000000000002\"\n")
+    write_file(root, "src/P.jl", PACKAGE)
+    write_file(root, "test/runtests.jl", ITEM_RUNNER)
+    write_file(root, "test/a_tests.jl", "@testitem \"f\" begin\n    @test P.f(1) == 2\nend\n")
+    write_file(root, "test/sub/b_tests.jl", "@testitem \"f and g\" begin\n    @test P.g(P.f(1)) == 4\nend\n")
+    git_run(root, "add", "-A")
+    git_run(root, "commit", "-q", "-m", "base")
+    Fallout.main(["build", "--root", root, "--tests", "test", "--map", "map.toml", "--jobs", "2"])
+    map = read_map(joinpath(root, "map.toml"))
+    @test map.layout.kind == :items
+    @test map.testsets["f"].functions == Dict("src/P.jl" => Set(["f(x)"]))
+    @test map.testsets["f and g"].functions == Dict("src/P.jl" => Set(["f(x)", "g(x::Int)"]))
+    static_options = Fallout.StaticMap.parse_options(["--root", root, "--tests", "test", "--commit", map.commit])
+    @test_throws "needs a test entry file" Fallout.StaticMap.layout(static_options)
+    write_file(root, "src/P.jl", replace(PACKAGE, "return 2x" => "return x + x"))
+    chosen = printed(["run", "--root", root, "--map", "map.toml"])
+    @test occursin("ran f and g", chosen)
+    @test !occursin("ran f\n", chosen)
 end
 
 @testset "environment files of the package and the runner's project select the full suite" begin
@@ -1017,7 +1109,8 @@ end
     write_file(root, ".git/info/exclude", "Manifest.toml\n")
     write_file(root, "Manifest.toml", "# an ignored environment\n")
     same = snapshot_commit(root)
-    @test !Fallout.code_changed(root, snapshot, Fallout.TOML.parsefile(joinpath(root, "built.toml"))["meta"])
+    built_map = read_map(joinpath(root, "built.toml"))
+    @test isempty(Fallout.code_changes(root, snapshot, built_map.layout, built_map.sources, built_map.project))
     @test Fallout.refresh_map(root, same; map = "built.toml", jobs = 4) == sort(collect(keys(before.testsets)))
     @test isempty(Fallout.refresh_map(root, same; map = "built.toml"))
 end
