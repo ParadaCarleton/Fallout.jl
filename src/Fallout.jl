@@ -932,7 +932,7 @@ end
 # ---------------------------------------------------------------------------------------
 
 """
-Names whose use marks code that reads source files or analyses the whole package (JET,
+Names whose use marks code that reads source files or analyzes the whole package (JET,
 Aqua, file scans): such a testset depends on every source file, not on the lines it runs.
 """
 const STATIC_MARKERS = Set(
@@ -960,7 +960,7 @@ const NAMED_INCLUDE = r"\binclude\(\s*joinpath\((?:\s*dirname\()*\s*(?:pkgdir|pa
 "A call that lists a module's names, the private ones included."
 const LISTED_NAMES = r"\bnames\([^()]*all\s*=\s*true"
 
-"Whether `item` reads or analyses code: a marker name, or listing a module's names (`names(mod; all = true)`)."
+"Whether `item` reads or analyzes code: a marker name, or listing a module's names (`names(mod; all = true)`)."
 function static_item(item::Item)::Bool
     located = ("pkgdir", "pathof")
     return any(marker -> marker in STATIC_MARKERS && !(marker in located), item.mentions) ||
@@ -1239,7 +1239,7 @@ function name_closure(seeds::Set{String}, binders::AbstractVector{Located})::Set
     return name_closure(grown, binders)
 end
 
-"Whether `item` reads or analyses code itself, mentions a name of `names`, or names a file of `scripts`."
+"Whether `item` reads or analyzes code itself, mentions a name of `names`, or names a file of `scripts`."
 function static_user(item::Item, names::AbstractSet{String}, scripts::AbstractVector{<:AbstractString})::Bool
     return static_item(item) || !isdisjoint(item.mentions, names) || any(file -> names_file(item.text, file), scripts)
 end
@@ -1247,7 +1247,7 @@ end
 """
     static_closure(binders, scripts)
 
-The names of the test definitions `binders` whose use reads or analyses code, by themselves or
+The names of the test definitions `binders` whose use reads or analyzes code, by themselves or
 through the files `scripts`. Every definition of a name must do so, and Base's names stay out.
 A struct whose constructor also reports a leak therefore stays out, as does a helper that
 ordinary tests share.
@@ -1392,7 +1392,7 @@ working tree when `target` is empty). Rules, in the order they appear in the rea
   * edited testset, new testset, changed test helper
   * names a changed file outside the sources (a fixture, a data file, a script): the testset, a
     helper it mentions, a script it names, or a function it executed holds the file's name
-  * static analysis: the testset reads or analyses code and any `.jl` file changed
+  * static analysis: the testset reads or analyzes code and any `.jl` file changed
 """
 function select_testsets(
         root::AbstractString,
@@ -1530,28 +1530,28 @@ function selection_context(
     if map.layout.kind == :suites
         suites = suite_files(new_snapshot, map.layout.suites, map.layout.suite_pattern)
     end
-    analysing = String[]
+    analyzing = String[]
     if any_jl
-        analysing = analysis_files(new_snapshot, map.sources)
+        analyzing = analysis_files(new_snapshot, map.sources)
     end
-    return SelectionContext(map, old_sources, new_tests, suites, runnable, analysing)
+    return SelectionContext(map, old_sources, new_tests, suites, runnable, analyzing)
 end
 
 """
     analysis_files(snapshot, sources)
 
-The `.jl` files that analyse code, and those outside the directories `sources` that name one of
+The `.jl` files that analyze code, and those outside the directories `sources` that name one of
 them. A test that names one is static analysis.
 """
 function analysis_files(snapshot::Snapshot, sources::AbstractVector{<:AbstractString})::Vector{String}
-    analysing = String[]
+    analyzing = String[]
     for path in files_holding(snapshot, vcat(collect(STATIC_MARKERS), "names("))
         tree = parsed(read_file(snapshot, path), path)
         if tree isa JS.SyntaxNode && any(static_item, tree_items(tree))
-            push!(analysing, path)
+            push!(analyzing, path)
         end
     end
-    return sort!(collect(keys(naming_files(snapshot, sources, analysing))))
+    return sort!(collect(keys(naming_files(snapshot, sources, analyzing))))
 end
 
 """
@@ -2046,7 +2046,7 @@ function runner_arguments(layout::Layout, names::AbstractVector{<:AbstractString
 end
 
 const NEW_TESTSET_REASON = "new testset, not in the map"
-const STATIC_ANALYSIS_REASON = "static analysis: reads or analyses code, a .jl file changed"
+const STATIC_ANALYSIS_REASON = "static analysis: reads or analyzes code, a .jl file changed"
 const PARTIAL_COVERAGE_REASON = "map status is "
 
 """

@@ -860,7 +860,7 @@ end
     @test names_in(select_testsets(root, before, before.commit, "HEAD")) == ["package script", "script"]
 end
 
-@testset "a test that runs a script which analyses code is static analysis" begin
+@testset "a test that runs a script which analyzes code is static analysis" begin
     for analysis in ("names(P; all = true)", "readdir(joinpath(pkgdir(P), \"src\"))")
         root = mktempdir()
         test_item_fixture(root)
