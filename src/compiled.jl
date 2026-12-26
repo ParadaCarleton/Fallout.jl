@@ -637,7 +637,7 @@ struct CodeGraph
 end
 
 """The number of `target`'s node; a new one waits in `queue` for its edges."""
-function node_number!(graph::CodeGraph, queue::Vector{Any}, @nospecialize(target::Any))::Int
+function node_number!(graph::CodeGraph, queue::AbstractVector, @nospecialize(target::Any))::Int
     return get!(graph.numbers, target) do
         push!(queue, target)
         push!(graph.nodes, Node(!(target isa Union{Core.MethodInstance, Method}), 0, Int[], Int[], Core.TypeName[], Core.TypeName[]))
@@ -655,7 +655,6 @@ function CodeGraph(starts::AbstractVector{Start}, code::Code)::CodeGraph
     graph, queue, index = CodeGraph(IdDict{Any, Int}(), [before]), Any[], MethodIndex(code)
     link!(graph, queue, graph.nodes[LOAD_NODE], load_calls(code), index)
     foreach(start -> node_number!(graph, queue, start.instance), starts)
-    follow!(graph, queue, code, index)
     loaded = [(; name = nameof(setup), found = setup_calls(code, setup)) for setup in code.setups]
     for start in starts, (; name, found) in loaded
         if name in start.setups
@@ -680,7 +679,7 @@ function follow!(graph::CodeGraph, queue::Vector{Any}, code::Code, index::Method
 end
 
 """Link `node` to the callable types among those that its source names, `found`."""
-function link!(graph::CodeGraph, queue::Vector{Any}, node::Node, found::Base.IdSet{Any}, index::MethodIndex)::Nothing
+function link!(graph::CodeGraph, queue::AbstractVector, node::Node, found::Base.IdSet{Any}, index::MethodIndex)::Nothing
     for type in found
         described = Base.unwrap_unionall(type)
         if described <: Function
@@ -698,7 +697,7 @@ Give a callable type's node its edges: the compiled instances of the tracked met
 can call. A method without one for this type can still run on another machine, so the method
 itself stands for it.
 """
-function connect!(graph::CodeGraph, queue::Vector{Any}, node::Node, @nospecialize(type::Any), ::Code, index::MethodIndex)::Nothing
+function connect!(graph::CodeGraph, queue::AbstractVector, node::Node, @nospecialize(type::Any), ::Code, index::MethodIndex)::Nothing
     for method in methods_of(index, type)
         compiled = false
         for instance in Base.specializations(method)
@@ -715,13 +714,13 @@ function connect!(graph::CodeGraph, queue::Vector{Any}, node::Node, @nospecializ
 end
 
 """Give the node of a method that nothing compiled its definition and the links that its source names."""
-function connect!(graph::CodeGraph, queue::Vector{Any}, node::Node, method::Method, code::Code, index::MethodIndex)::Nothing
+function connect!(graph::CodeGraph, queue::AbstractVector, node::Node, method::Method, code::Code, index::MethodIndex)::Nothing
     node.definition = definition_number(code, method)
     return link!(graph, queue, node, mentions(method, code), index)
 end
 
 """Give an instance's node its definition, edges and links."""
-function connect!(graph::CodeGraph, queue::Vector{Any}, node::Node, instance::Core.MethodInstance, code::Code, index::MethodIndex)::Nothing
+function connect!(graph::CodeGraph, queue::AbstractVector, node::Node, instance::Core.MethodInstance, code::Code, index::MethodIndex)::Nothing
     method = instance.def
     if !(method isa Method)
         return nothing
