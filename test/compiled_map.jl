@@ -310,7 +310,8 @@ end
     write_file(root, "src/CompiledFixture.jl", COMPILED_PACKAGE)
     write_file(root, "test/items.jl", COMPILED_ITEMS)
     write_file(root, "test/helpers.jl", HELPERS)
-    write_file(root, "test/runtests.jl", "include(\"limits.jl\")\n")
+    write_file(root, "test/runtests.jl", "include(\"limits.jl\")\nENV[\"TOLERANCE\"] = read(\"tolerance.txt\", String)\n")
+    write_file(root, "test/tolerance.txt", "1e-6")
     write_file(root, "test/limits.jl", "const LIMIT = 10\n")
     write_file(root, "test/bounds.jl", "const BOUND = 10\n")
     write_file(root, "test/rows.csv", "1,2")
@@ -438,9 +439,11 @@ end
     write_file(root, "test/bounds.jl", "const BOUND = 11\n")
     @test issubset(["setup", "setup bound", "setup by name"], names_in(select_testsets(root, map, map.commit, "")))
     write_file(root, "test/bounds.jl", "const BOUND = 10\n")
-    write_file(root, "test/limits.jl", "const LIMIT = 11\n")
-    @test select_testsets(root, map, map.commit, "").full == ["test/limits.jl changed: the runner names it"]
-    write_file(root, "test/limits.jl", "const LIMIT = 10\n")
+    for (file, before, after) in (("test/limits.jl", "const LIMIT = 10\n", "const LIMIT = 11\n"), ("test/tolerance.txt", "1e-6", "1e-3"))
+        write_file(root, file, after)
+        @test select_testsets(root, map, map.commit, "").full == ["$file changed: the runner names it"]
+        write_file(root, file, before)
+    end
     # The testset names the script, which names the data.
     write_file(root, "test/rows.csv", "3,4")
     @test "reads rows" in names_in(select_testsets(root, map, map.commit, ""))

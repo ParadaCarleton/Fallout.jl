@@ -1391,7 +1391,7 @@ Select the map's testsets affected by the change from revision `base` to `target
 working tree when `target` is empty). Rules, in the order they appear in the reasons:
 
   * full suite: a `Project.toml` or `Manifest.toml` changed, an `__init__`, or (unless the tests are an entry file) the runner
-    or a script that the runner names
+    or a file outside the sources that the runner names, other than a test file
   * runs changed code: the testset executed a line of a function whose body changed
   * dispatch: a function's signatures were added, removed or edited, so any testset that ran
     any method of that name may now dispatch differently
@@ -1488,10 +1488,6 @@ function change_set(
             ],
         )
     end
-    deltas = Union{Nothing, Delta}[
-        isempty(full) && class in (:source, :test) ? file_delta(old_snapshot, new_snapshot, change) : nothing
-            for (change, class) in zip(changes, classes)
-    ]
     files = String[]
     if isempty(full)
         # A comment counts too: a test can read the file's text. So a script that the map covers stays here.
@@ -1499,12 +1495,15 @@ function change_set(
         named = naming_files(new_snapshot, map.sources, outside)
         files = collect(keys(named))
         if map.layout.kind != :entry
-            # A file that the runner includes can hold only constants, which leave no trace in a map.
-            others = [change.path for (change, class) in zip(changes, classes) if class == :other]
-            included = sort!(collect(intersect(others, get(named, map.runner, Set{String}()))))
-            append!(full, string.(included, " changed: the runner names it"))
+            # What the runner reads or includes can set a constant or a variable, which leaves no trace in a map.
+            read_by_runner = setdiff(get(named, map.runner, Set{String}()), test_paths)
+            append!(full, string.(sort!(collect(read_by_runner)), " changed: the runner names it"))
         end
     end
+    deltas = Union{Nothing, Delta}[
+        isempty(full) && class in (:source, :test) ? file_delta(old_snapshot, new_snapshot, change) : nothing
+            for (change, class) in zip(changes, classes)
+    ]
     return ChangeSet(changes, classes, deltas, old_snapshot, new_snapshot, new_tests, files, full)
 end
 
