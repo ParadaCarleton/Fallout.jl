@@ -430,10 +430,7 @@ slashed(path::AbstractString)::String = replace(path, Base.Filesystem.path_separ
 Whether `path` lies in directory `dir`, both relative to the root and `/`-separated. The root
 itself is `.` or, as the folder of a file in it, empty.
 """
-within(path::AbstractString, dir::AbstractString)::Bool = dir in ("", ".", path) || startswith(path, string(dir, "/"))
-
-"The directories among `sources`: a map can also cover single files, the scripts that a run loaded."
-source_directories(sources::AbstractVector{<:AbstractString})::Vector{String} = String[source for source in sources if !endswith(source, ".jl")]
+within(path::AbstractString, dir::AbstractString)::Bool = dir in ("", ".") || startswith(path, string(dir, "/"))
 
 "A path option in the form git reports paths: normalized, `/`-separated, no trailing `/` (`./test/` is `test`)."
 path_option(path::AbstractString)::String = String(rstrip(slashed(normpath(path)), '/'))
@@ -819,11 +816,14 @@ file order, and a testset's coverage names functions by their position in that l
 function is known by its file and its signature header without whitespace, so methods
 sharing a name are told apart by their arguments, and an edit elsewhere in the file
 leaves the identity alone.
+`sources` are the source directories. `scripts` are the files outside them that the map covers
+too: the scripts and test helpers that a run loaded (`CompiledMap.build`).
 """
 struct CoverageMap
     commit::String
     layout::Layout
     sources::Vector{String}
+    scripts::Vector{String}
     runner::String
     project::String
     definitions::Dict{String, Vector{String}}
@@ -896,6 +896,7 @@ function read_map(path::AbstractString)::CoverageMap
         meta["commit"],
         Layout(meta),
         String[meta["sources"]...],
+        String[get(meta, "scripts", String[])...],
         meta["runner"],
         project,
         definitions,
@@ -1319,8 +1320,7 @@ function environment_digest(
         sources::AbstractVector{<:AbstractString},
         project::AbstractString,
     )::String
-    directories = source_directories(sources)
-    folders = sort(unique(normpath.(vcat([".", String(project), "test"], dirname.(directories), directories))))
+    folders = sort(unique(normpath.(vcat([".", String(project), "test"], [dirname(String(dir)) for dir in sources], String[sources...]))))
     context = SHA.SHA256_CTX()
     for folder in folders
         directory = joinpath(root, folder)
@@ -1354,7 +1354,7 @@ function dependency_file(
     folders = Set(
         vcat(
             [""],
-            dirname.(source_directories(sources)),
+            [dirname(dir) for dir in sources],
             [project == "." ? "" : rstrip(project, '/')],
         )
     )
@@ -1472,7 +1472,7 @@ function change_set(
     )
     test_dir = tests_directory(map.layout)
     classes = [
-        path_class(change.path, test_paths, test_dir, map.sources)
+        change.path in map.scripts ? :source : path_class(change.path, test_paths, test_dir, map.sources)
             for change in changes
     ]
     full = full_suite_reasons(changes, map.sources, map.project)
@@ -1494,7 +1494,7 @@ function change_set(
     files = String[]
     if isempty(full)
         # A comment counts too: a test can read the file's text. So a script that the map covers stays here.
-        outside = [change.path for (change, class) in zip(changes, classes) if class != :source || change.path in map.sources]
+        outside = [change.path for (change, class) in zip(changes, classes) if class != :source || change.path in map.scripts]
         files = collect(keys(naming_files(new_snapshot, map.sources, outside)))
     end
     return ChangeSet(changes, classes, deltas, old_snapshot, new_snapshot, new_tests, files, full)
@@ -1530,7 +1530,7 @@ function selection_context(
         Located, Iterators.flatten(
             (
                 [Located(path, item) for item in items_at(old_snapshot, path, true)]
-                    for path in snapshot_source_files(old_snapshot, map.sources)
+                    for path in covered_files(old_snapshot, map)
             )
         )
     )
@@ -1586,6 +1586,12 @@ function snapshot_source_files(
                 any(within(path, dir) for dir in sources)
         )
     )
+end
+
+"The `.jl` files of a snapshot that `map` covers: those of its source directories, and its scripts."
+function covered_files(snapshot::Snapshot, map::CoverageMap)::Vector{String}
+    scripts = isempty(map.scripts) ? String[] : intersect(map.scripts, snapshot_source_files(snapshot, ["."]))
+    return vcat(snapshot_source_files(snapshot, map.sources), scripts)
 end
 
 """

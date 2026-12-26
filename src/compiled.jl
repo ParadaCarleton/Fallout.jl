@@ -438,16 +438,13 @@ callables that its assignment names (`load_mentions!`).
 function mentions(method::Method, code::Code)::Base.IdSet{Any}
     found = Base.IdSet{Any}()
     if isdefined(method, :source) && method.source !== nothing
-        modules = Dict{Int, Module}()
+        globals = Dict{Int, Any}()
         for (position, part) in enumerate(Base.uncompressed_ir(method).code)
             mention!(found, code, part)
-            name = looked_up(modules, part)
+            name = looked_up(globals, part)
             if name !== nothing
                 mention!(found, code, name)
-                named = resolved(name.mod, name.name)
-                if named isa Module
-                    modules[position] = named
-                end
+                globals[position] = resolved(name.mod, name.name)
             end
         end
     end
@@ -455,21 +452,28 @@ function mentions(method::Method, code::Code)::Base.IdSet{Any}
 end
 
 """
-    looked_up(modules, part)
+    looked_up(globals, part)
 
-The global that a statement of lowered code reads: `name`, or `name` of a module (`getproperty`).
-`modules` holds the modules that earlier statements read, by their positions.
+The global that a statement of lowered code reads: `name`, or `name` of a module (`Inner.name`,
+`getfield(Inner, :name)`). `globals` holds what earlier statements read, by their positions.
 """
-looked_up(::AbstractDict{Int, Module}, part::GlobalRef)::GlobalRef = part
-function looked_up(modules::AbstractDict{Int, Module}, part::Expr)::Union{GlobalRef, Nothing}
-    if part.head == :call && length(part.args) == 3 && resolved(Base, first(part.args)) === getproperty && last(part.args) isa QuoteNode
-        owner, name = part.args[2], last(part.args).value
-        home = owner isa Core.SSAValue ? get(modules, owner.id, nothing) : resolved(Main, owner)
-        return home isa Module && name isa Symbol ? GlobalRef(home, name) : nothing
+looked_up(::AbstractDict{<:Integer}, part::GlobalRef)::GlobalRef = part
+function looked_up(globals::AbstractDict{<:Integer}, part::Expr)::Union{GlobalRef, Nothing}
+    if part.head == :call && length(part.args) == 3
+        lookup, home, name = part.args
+        if operand(globals, lookup) in (getproperty, getfield, getglobal) && name isa QuoteNode && name.value isa Symbol
+            home = operand(globals, home)
+            return home isa Module ? GlobalRef(home, name.value) : nothing
+        end
     end
     return nothing
 end
-looked_up(::AbstractDict{Int, Module}, @nospecialize(::Any))::Nothing = nothing
+looked_up(::AbstractDict{<:Integer}, @nospecialize(::Any))::Nothing = nothing
+
+"""The value of an operand that is a global, a literal module or an earlier statement in `globals`; `nothing` for any other."""
+operand(globals::AbstractDict{<:Integer}, part::Core.SSAValue)::Any = get(globals, part.id, nothing)
+operand(::AbstractDict{<:Integer}, part::Module)::Module = part
+operand(::AbstractDict{<:Integer}, @nospecialize(part::Any))::Any = resolved(Main, part)
 
 """Add the callable types that `part` of a method's lowered code names to `found`."""
 function mention!(found::Base.IdSet{Any}, code::Code, part::Expr)::Nothing
@@ -839,13 +843,14 @@ function build(
     snapshot = Fallout.Snapshot(String(root), "")
     located = Fallout.test_items(snapshot, layout)
     test_files = unique(entry.path for entry in located)
-    append!(sources, setdiff(script_files(snapshot), Fallout.snapshot_source_files(snapshot, sources), test_files))
     names = [entry.item.name for entry in located if entry.item.kind == :testset]
     unknown = setdiff(keys(bodies), names)
     if !isempty(unknown)
         error("no testset in ", tests, " is called ", join(sort!(collect(unknown)), ", "))
     end
     source_files = Fallout.snapshot_source_files(snapshot, sources)
+    scripts = setdiff(script_files(snapshot), source_files, test_files)
+    append!(source_files, scripts)
     files = union(source_files, test_files)
     parsed = Dict(path => Fallout.items_at(snapshot, path, true) for path in files)
     definitions = collect(
@@ -891,7 +896,7 @@ function build(
     meta = Dict{String, Any}(
         Fallout.layout_meta(layout)...,
         "commit" => revision, "built" => string(Dates.now()), "julia" => string(VERSION), "compiled" => true,
-        "runner" => runner, "project" => project, "sources" => sources,
+        "runner" => runner, "project" => project, "sources" => sources, "scripts" => scripts,
         "environment" => Fallout.environment_digest(root, sources, project),
     )
     document = Dict{String, Any}(

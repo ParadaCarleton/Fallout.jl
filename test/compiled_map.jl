@@ -125,6 +125,7 @@ only_in_helper() = 1
 only_through_setup() = 1
 module Backend
 decode() = 1
+encode() = 1
 end
 default_handler() = 8
 const HANDLERS = Dict{Symbol, Function}()
@@ -234,6 +235,12 @@ end
 @testitem "inner module" begin
     Base.invokelatest(Base.inferencebarrier(CompiledFixture.Backend.decode))
 end
+@testitem "field of a module" begin
+    Base.invokelatest(Base.inferencebarrier(getfield(CompiledFixture.Backend, :encode)))
+end
+@testitem "reads rows" begin
+    "helpers.jl"
+end
 @testitem "sorted" begin
     CompiledFixture.sort_rows()
 end
@@ -258,6 +265,11 @@ end
 @testitem "failed" begin
     error()
 end
+"""
+
+const HELPERS = """
+run_case() = CompiledFixture.only_in_helper()
+read(joinpath(@__DIR__, "rows.csv"), String)
 """
 
 "Every test item of a file as a function in a module of its own, with the file's shared setups in `Main`."
@@ -287,7 +299,8 @@ end
     write_file(root, "WorkloadFixture/src/WorkloadFixture.jl", "module WorkloadFixture\nmacro compile_workload(body)\n    return nothing\nend\nend\n")
     write_file(root, "src/CompiledFixture.jl", COMPILED_PACKAGE)
     write_file(root, "test/items.jl", COMPILED_ITEMS)
-    write_file(root, "test/helpers.jl", "run_case() = CompiledFixture.only_in_helper()\n")
+    write_file(root, "test/helpers.jl", HELPERS)
+    write_file(root, "test/rows.csv", "1,2")
     write_file(root, ".gitignore", "maps/\n")
     git_run(root, "add", "-A")
     git_run(root, "commit", "-q", "-m", "base")
@@ -332,6 +345,7 @@ end
     @test issubset(["from_table(x)", "stored(x)"], reach("table"))
     @test "only_through_setup()" in reach("setup by name") && !("only_through_setup()" in reach("setup"))
     @test "decode()" in reach("inner module") && !("decode()" in reach("table"))
+    @test "encode()" in reach("field of a module") && !("encode()" in reach("table"))
     # The helper file holds no test item, and its call leaves no edge.
     @test "only_in_helper()" in reach("helper file") && !("only_in_helper()" in reach("table"))
     @test !("eager()" in reach("plain"))
@@ -391,14 +405,14 @@ end
     write_file(root, "src/CompiledFixture.jl", replace(source, "overloaded(x::String) = 2" => "overloaded(x::String) = 5"))
     @test names_in(select_testsets(root, map, map.commit, "")) == ["both", "failed", "repeated"]
     write_file(root, "src/CompiledFixture.jl", source)
-    @test map.sources == ["src", "test/helpers.jl"]
-    write_file(root, "test/helpers.jl", "run_case() = CompiledFixture.only_in_helper() + 1\n")
-    @test names_in(select_testsets(root, map, map.commit, "")) == ["failed", "helper file", "repeated"]
-    write_file(root, "test/helpers.jl", "run_case() = CompiledFixture.only_in_helper()\n")
-    # A map that covers a script has the environment of its directories alone.
-    write_file(root, "scripts/Project.toml", "")
-    @test Fallout.environment_digest(root, ["src", "scripts/a.jl"], ".") == Fallout.environment_digest(root, ["src"], ".")
-    rm(joinpath(root, "scripts"); recursive = true)
+    @test map.sources == ["src"] && map.scripts == ["test/helpers.jl"]
+    write_file(root, "test/helpers.jl", replace(HELPERS, "only_in_helper()" => "only_in_helper() + 1"))
+    @test names_in(select_testsets(root, map, map.commit, "")) == ["failed", "helper file", "reads rows", "repeated"]
+    write_file(root, "test/helpers.jl", HELPERS)
+    # The testset names the script, which names the data.
+    write_file(root, "test/rows.csv", "3,4")
+    @test "reads rows" in names_in(select_testsets(root, map, map.commit, ""))
+    write_file(root, "test/rows.csv", "1,2")
     # Only a precompile workload runs this macro and this function.
     for edit in ("only_precompiled() = 1" => "only_precompiled() = 2", ":(only_precompiled())" => ":(only_precompiled(); 1)")
         write_file(root, "src/CompiledFixture.jl", replace(source, edit))

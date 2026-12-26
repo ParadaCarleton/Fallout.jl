@@ -286,7 +286,8 @@ move line numbers but not headers, so a map stays valid while the code around it
   a loop over `names(M)`) selects too little.
 - Testsets are run by name. A testset with an interpolated name, or one inside a
   loop, cannot be mapped: `build` stops on the first and warns on the second.
-- Code outside the mapped source directories (`scripts/`, `benchmarks/`) is not covered. A
+- Code outside the mapped source directories (`scripts/`, `benchmarks/`) is not covered, except
+  that `CompiledMap.build` also covers the scripts and test helpers that its run loaded. A
   change there selects by the file's name alone: a path built at run time selects too little.
 - A file's name in a comment counts as a use of the file.
 - A static-analysis testset cannot say which files it reads, so any `.jl` change
