@@ -144,12 +144,8 @@ function called_type(@nospecialize(signature::Type))::Any
     return Base.rewrap_unionall(Base.unwrapva(parameters[callable_place(parameters)]), signature)
 end
 
-if isdefined(Base, :type_parameter)
-    """The type `X` of a type `Type{X}`."""
-    built_type(@nospecialize(type::Any))::Any = Base.type_parameter(type)
-else
-    built_type(@nospecialize(type::Any))::Any = first(type.parameters)
-end
+"""The type `X` of a type `Type{X}`. Julia 1.14 deprecates the `parameters` of such a type."""
+built_type(@nospecialize(type::Any))::Any = isdefined(Base, :type_parameter) ? Base.type_parameter(type) : first(type.parameters)
 
 """The type that calls of `type`'s constructors have. An abstract type stands for its own alone, not for its subtypes'."""
 function constructor_type(@nospecialize(type::Type))::Type

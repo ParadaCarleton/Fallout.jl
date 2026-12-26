@@ -45,7 +45,7 @@ overloaded(x::Int) = 1
 overloaded(x::String) = 2
 overloaded(x::Symbol) = 3
 overloaded(x::Float64) = 4
-both(x) = overloaded(1) + overloaded(x)
+both() = overloaded(1) + overloaded(Base.inferencebarrier("text"))
 end
 """
 
@@ -98,7 +98,7 @@ end
     CompiledFixture.handled(1)
 end
 @testitem "both" begin
-    CompiledFixture.both(Base.inferencebarrier("text"))
+    CompiledFixture.both()
 end
 @testitem "failed" begin
     error()
@@ -166,6 +166,10 @@ end
     @test "(handler::Handler)(x)" in reach("handled")
     @test !("(handler::Handler)(x)" in reach("plain"))
     # The call with an edge does not hide the other one, which Julia looks up as it runs.
+    overloads = Base.invokelatest(getglobal, package, :overloaded)
+    both = Base.method_instance(Base.invokelatest(getglobal, package, :both), ())
+    edges = [target.def.sig for target in Fallout.compiled_callees(both, Base.get_world_counter()) if target.def isa Method]
+    @test Tuple{typeof(overloads), Int} in edges && !(Tuple{typeof(overloads), String} in edges)
     @test "overloaded(x::String)" in reach("both")
     # No function of the source holds `macro_made`, so the map names the macro that wrote it.
     @test isempty(reach("made"))
@@ -177,6 +181,8 @@ end
     source = read(joinpath(root, "src/CompiledFixture.jl"), String)
     write_file(root, "src/CompiledFixture.jl", replace(source, "task_body() = 7" => "task_body() = 8"))
     @test names_in(select_testsets(root, map, map.commit, "")) == ["failed", "task"]
+    write_file(root, "src/CompiledFixture.jl", replace(source, "overloaded(x::String) = 2" => "overloaded(x::String) = 5"))
+    @test names_in(select_testsets(root, map, map.commit, "")) == ["both", "failed"]
     write_file(root, "src/CompiledFixture.jl", replace(source, ":(\$name() = 3)" => ":(\$name() = 4)"))
     macro_edit = select_testsets(root, map, map.commit, "")
     @test names_in(macro_edit) == ["failed", "made"]
