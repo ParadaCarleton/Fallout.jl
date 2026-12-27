@@ -362,16 +362,17 @@ const IndexedMethod = @NamedTuple{callable::Any, method::Method}
 """
 The tracked methods by the name of their callable's type. `general` holds those whose callable has
 no single name (`(f::F)(x) where F`). One index costs one visit of Julia's method table; a search
-of the table for each callable costs a visit each. `callable` keeps the answers of `is_callable`.
+of the table for each callable costs a visit each. `matches` keeps the answers of `methods_of`,
+`nothing` for a type without a method.
 """
 struct MethodIndex
     named::IdDict{Core.TypeName, Vector{IndexedMethod}}
     general::Vector{IndexedMethod}
-    callable::IdDict{Any, Bool}
+    matches::IdDict{Any, Union{Nothing, Vector{Method}}}
 end
 
 function MethodIndex(code::Code)::MethodIndex
-    index = MethodIndex(IdDict{Core.TypeName, Vector{IndexedMethod}}(), IndexedMethod[], IdDict{Any, Bool}())
+    index = MethodIndex(IdDict{Core.TypeName, Vector{IndexedMethod}}(), IndexedMethod[], IdDict{Any, Union{Nothing, Vector{Method}}}())
     Base.visit(Core.methodtable) do method::Method
         if definition_number(code, method) != 0
             callable = called_type(method.sig)
@@ -385,10 +386,14 @@ function MethodIndex(code::Code)::MethodIndex
 end
 
 """
-The tracked methods of callables of type `type`, those that take their keywords included.
+The tracked methods of callables of type `type`, those that take their keywords included;
+`nothing` when it has none.
 A closure or a comprehension that captures `type` would compile again for each type.
 """
-function methods_of(index::MethodIndex, @nospecialize(type::Any))::Vector{Method}
+function methods_of(index::MethodIndex, @nospecialize(type::Any))::Union{Nothing, Vector{Method}}
+    if haskey(index.matches, type)
+        return index.matches[type]
+    end
     found = Method[]
     matching!(found, index.general, type)
     for name in callable_names(type)
@@ -396,11 +401,11 @@ function methods_of(index::MethodIndex, @nospecialize(type::Any))::Vector{Method
             matching!(found, index.named[name], type)
         end
     end
-    return found
+    return index.matches[type] = isempty(found) ? nothing : found
 end
 
 """Add the methods among `listed` whose callable can have type `type` to `found`."""
-function matching!(found::Vector{Method}, listed::Vector{IndexedMethod}, @nospecialize(type::Any))::Nothing
+function matching!(found::AbstractVector{Method}, listed::AbstractVector{IndexedMethod}, @nospecialize(type::Any))::Nothing
     for (; callable, method) in listed
         if typeintersect(callable, type) !== Union{}
             push!(found, method)
@@ -419,14 +424,7 @@ function is_callable(index::MethodIndex, @nospecialize(type::Any))::Bool
     if type === Function || type === Any || Base.isType(Base.unwrap_unionall(type))
         return false
     end
-    if type <: Function
-        return true
-    end
-    known = get(index.callable, type, nothing)
-    if known !== nothing
-        return known
-    end
-    return index.callable[type] = !isempty(methods_of(index, type))
+    return type <: Function || methods_of(index, type) !== nothing
 end
 
 """
@@ -722,7 +720,7 @@ can call. A method without one for this type can still run on another machine, s
 itself stands for it.
 """
 function connect!(graph::CodeGraph, queue::AbstractVector, node::Node, @nospecialize(type::Any), ::Code, index::MethodIndex)::Nothing
-    for method in methods_of(index, type)
+    for method in something(methods_of(index, type), ())
         compiled = false
         for instance in Base.specializations(method)
             if typeintersect(called_type(instance.specTypes), type) !== Union{}

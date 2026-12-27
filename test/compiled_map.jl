@@ -511,13 +511,23 @@ end
     @test found == Base.IdSet{Any}([typeof(Fallout.git), typeof(sin), typeof(cos), Int, CompiledMap.constructor_type(Int)])
 end
 
+"""A callable whose type has a parameter, so that a test can ask for many types of it."""
+struct Held{T} end
+(held::Held)(x) = held
+
 @testset "a further type costs the walk no compilation" begin
     CompiledMap = Fallout.CompiledMap
     code = CompiledMap.Code(Fallout, Module[], Fallout.Located[], Fallout.StaticMap.placements_of(pwd(), Fallout.StaticMap.Definition[]), Base.get_world_counter())
-    index = CompiledMap.MethodIndex(code)
-    # The first types compile the walk itself.
-    compile_times = [(@timed CompiledMap.is_callable(index, Dict{key, Int8})).compile_time for key in (Int8, Int16, Int32, Int64)]
-    @test last(compile_times) == 0
+    index, method = CompiledMap.MethodIndex(code), only(methods(Held{Int}()))
+    index.named[Base.unwrap_unionall(Held).name] = [(; callable = CompiledMap.called_type(method.sig), method)]
+    for (wrapper, callable) in ((Held, true), (Set, false))
+        # The first types compile the walk itself.
+        asked = [@timed CompiledMap.is_callable(index, wrapper{key}) for key in (Int8, Int16, Int32, Int64)]
+        @test all(answer -> answer.value == callable, asked)
+        @test last(asked).compile_time == 0
+    end
+    @test CompiledMap.methods_of(index, Held{Int8}) == [method]
+    @test CompiledMap.methods_of(index, Set{Int8}) === nothing
 end
 
 @testset "code that runs as a module loads is read in its own module" begin
