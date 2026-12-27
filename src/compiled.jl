@@ -852,8 +852,17 @@ The tree must match `commit`, and the process must have loaded this tree's code.
 A testset's `names` are those that select it when a change touches them: the names of the
 statements (a macro call, a struct) that wrote a method it reaches.
 """
-build(root::AbstractString, map_path::AbstractString, bodies::AbstractDict{<:AbstractString, <:Function}; options...)::Nothing =
-    Base.invokelatest(build_latest, root, map_path, bodies; options...)
+function build(
+        root::AbstractString, map_path::AbstractString, bodies::AbstractDict{<:AbstractString, <:Function};
+        package::Module, setups::AbstractVector{Module}, milliseconds::AbstractDict{<:AbstractString, <:Integer}, world::UInt, tests::AbstractString,
+        sources::AbstractVector{<:AbstractString}, runner::AbstractString, project::AbstractString,
+        commit::AbstractString,
+    )::Nothing
+    return Base.invokelatest(
+        build_latest, root, map_path, bodies;
+        package, setups, milliseconds, world, tests, sources, runner, project, commit,
+    )
+end
 
 """
     build_latest(root, map_path, bodies; options...)

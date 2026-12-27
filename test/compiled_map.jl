@@ -334,6 +334,7 @@ end
     # A server that started before the suite builds the map: its world holds none of the suite's modules.
     build(chosen::AbstractDict{<:AbstractString, <:Function})::Nothing =
         Base.invoke_in_world(server_world, Fallout.CompiledMap.build, root, "maps/map.toml", chosen; options...)
+    @test !hasmethod(Fallout.CompiledMap.build, Tuple{String, String, Dict{String, Function}}, (:absent_option,))
     @test_throws "has not run" build(bodies)
     foreach(Base.invokelatest, values(bodies))
     # Replace a method after the body that calls it: its old edges must count.
