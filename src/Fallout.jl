@@ -1385,10 +1385,12 @@ function path_class(
 end
 
 """
-    select_testsets(root, map, base, target)
+    select_testsets(root, map, base, target; dependency_files = true)
 
 Select the map's testsets affected by the change from revision `base` to `target` (the
-working tree when `target` is empty). Rules, in the order they appear in the reasons:
+working tree when `target` is empty). With `dependency_files = false` a changed `Project.toml`
+or `Manifest.toml` counts for nothing: the caller compares the packages itself, for instance to
+let a change that only adds one keep its skips. Rules, in the order they appear in the reasons:
 
   * full suite: a `Project.toml` or `Manifest.toml` changed, an `__init__`, or (unless the tests are an entry file) the runner
     or a file outside the sources that the runner names, other than a test file
@@ -1408,9 +1410,10 @@ function select_testsets(
         root::AbstractString,
         map::CoverageMap,
         base::AbstractString,
-        target::AbstractString,
+        target::AbstractString;
+        dependency_files::Bool = true,
     )::Selection
-    set = change_set(root, map, base, target)
+    set = change_set(root, map, base, target; dependency_files)
     if !isempty(set.full)
         return full_selection(set, set.full)
     end
@@ -1453,14 +1456,16 @@ function load_reasons(deltas::AbstractVector{Delta})::Vector{String}
     )
 end
 
-"The change set from revision `base` to `target` (the working tree when empty) under `map`."
+"The change set from revision `base` to `target` (the working tree when empty) under `map`, with or without its dependency files."
 function change_set(
         root::AbstractString,
         map::CoverageMap,
         base::AbstractString,
-        target::AbstractString,
+        target::AbstractString;
+        dependency_files::Bool = true,
     )::ChangeSet
     changes = file_changes(root, base, target)
+    dependency_files || filter!(change -> !dependency_file(change.path, map.sources, map.project), changes)
     old_snapshot = Snapshot(String(root), String(base))
     new_snapshot = Snapshot(String(root), String(target))
     old_tests = test_items(old_snapshot, map.layout)
