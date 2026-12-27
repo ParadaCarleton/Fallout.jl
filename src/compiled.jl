@@ -858,6 +858,24 @@ function build(
         sources::AbstractVector{<:AbstractString}, runner::AbstractString, project::AbstractString,
         commit::AbstractString,
     )::Nothing
+    return Base.invokelatest(
+        build_latest, root, map_path, bodies;
+        package, setups, milliseconds, world, tests, sources, runner, project, commit,
+    )
+end
+
+"""
+    build_latest(root, map_path, bodies; options...)
+
+`build` in the newest world. The caller's world can be older than the suite's modules, and `names`
+then lists nothing of theirs.
+"""
+function build_latest(
+        root::AbstractString, map_path::AbstractString, bodies::AbstractDict{<:AbstractString, <:Function};
+        package::Module, setups::AbstractVector{Module}, milliseconds::AbstractDict{<:AbstractString, <:Integer}, world::UInt, tests::AbstractString,
+        sources::AbstractVector{<:AbstractString}, runner::AbstractString, project::AbstractString,
+        commit::AbstractString,
+    )::Nothing
     # Git names a file `src/a.jl`, never `./src/a.jl`.
     tests, runner, project = Fallout.path_option.((tests, runner, project))
     sources = Fallout.path_option.(sources)
