@@ -562,17 +562,18 @@ The binding that `binding` names after each import of one origin, and whether it
 that modules in use export. Such a constant has no single origin.
 """
 function imported(binding::Assignment)::@NamedTuple{binding::Assignment, exported::Bool}
-    while true
-        partition = Base.lookup_binding_partition(Base.tls_world_age(), GlobalRef(binding.owner, binding.name))
-        kind = Base.binding_kind(partition)
-        if !Base.is_some_binding_imported(kind)
-            return (; binding, exported = kind == Base.PARTITION_KIND_IMPLICIT_CONST)
-        end
+    partition = lookup(binding)
+    while Base.is_some_binding_imported(Base.binding_kind(partition))
         origin = (Base.partition_restriction(partition)::Core.Binding).globalref
         binding = (; owner = origin.mod, name = origin.name)
+        partition = lookup(binding)
     end
-    return
+    return (; binding, exported = Base.binding_kind(partition) == Base.PARTITION_KIND_IMPLICIT_CONST)
 end
+
+"""What `binding` names in the current world."""
+lookup(binding::Assignment)::Core.BindingPartition =
+    Base.lookup_binding_partition(Base.tls_world_age(), GlobalRef(binding.owner, binding.name))
 
 """
     assignments(home, name)
@@ -612,8 +613,8 @@ assignment names (`Rules.make()`).
 """
 load_mentions!(found::Base.IdSet{Any}, code::Code, home::Module, name::Symbol)::Nothing =
     load_mentions!(found, code, assignments(home, name))
-function load_mentions!(found::Base.IdSet{Any}, code::Code, queue::Vector{Assignment})::Nothing
-    seen = Set(queue)
+function load_mentions!(found::Base.IdSet{Any}, code::Code, starts::AbstractVector{Assignment})::Nothing
+    seen, queue = Set(starts), copy(starts)
     while !isempty(queue)
         binding = pop!(queue)
         identifiers = load_identifiers(code, binding.owner, binding.name)
