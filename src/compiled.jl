@@ -362,16 +362,17 @@ const IndexedMethod = @NamedTuple{callable::Any, method::Method}
 """
 The tracked methods by the name of their callable's type. `general` holds those whose callable has
 no single name (`(f::F)(x) where F`). One index costs one visit of Julia's method table; a search
-of the table for each callable costs a visit each. `callable` keeps the answers of `is_callable`.
+of the table for each callable costs a visit each. `matches` keeps the answers of `methods_of`,
+`nothing` for a type without a method.
 """
 struct MethodIndex
     named::IdDict{Core.TypeName, Vector{IndexedMethod}}
     general::Vector{IndexedMethod}
-    callable::IdDict{Any, Bool}
+    matches::IdDict{Any, Union{Nothing, Vector{Method}}}
 end
 
 function MethodIndex(code::Code)::MethodIndex
-    index = MethodIndex(IdDict{Core.TypeName, Vector{IndexedMethod}}(), IndexedMethod[], IdDict{Any, Bool}())
+    index = MethodIndex(IdDict{Core.TypeName, Vector{IndexedMethod}}(), IndexedMethod[], IdDict{Any, Union{Nothing, Vector{Method}}}())
     Base.visit(Core.methodtable) do method::Method
         if definition_number(code, method) != 0
             callable = called_type(method.sig)
@@ -384,11 +385,36 @@ function MethodIndex(code::Code)::MethodIndex
     return index
 end
 
-"""The tracked methods of callables of type `type`, those that take their keywords included."""
-function methods_of(index::MethodIndex, @nospecialize(type::Any))::Vector{Method}
-    lists = [index.general]
-    append!(lists, [index.named[name] for name in callable_names(type) if haskey(index.named, name)])
-    return Method[method for listed in lists for (; callable, method) in listed if typeintersect(callable, type) !== Union{}]
+"""
+The tracked methods of callables of type `type`, those that take their keywords included;
+`nothing` when it has none.
+A closure or a comprehension that captures `type` would compile again for each type.
+"""
+function methods_of(index::MethodIndex, @nospecialize(type::Any))::Union{Nothing, Vector{Method}}
+    # `nothing` is an answer, so `missing` stands for a type that has none yet.
+    known = get(index.matches, type, missing)
+    if known !== missing
+        return known
+    end
+    found = Method[]
+    matching!(found, index.general, type)
+    for name in callable_names(type)
+        listed = get(index.named, name, nothing)
+        if listed !== nothing
+            matching!(found, listed, type)
+        end
+    end
+    return index.matches[type] = isempty(found) ? nothing : found
+end
+
+"""Add the methods among `listed` whose callable can have type `type` to `found`."""
+function matching!(found::AbstractVector{Method}, listed::AbstractVector{IndexedMethod}, @nospecialize(type::Any))::Nothing
+    for (; callable, method) in listed
+        if typeintersect(callable, type) !== Union{}
+            push!(found, method)
+        end
+    end
+    return nothing
 end
 
 """
@@ -401,7 +427,7 @@ function is_callable(index::MethodIndex, @nospecialize(type::Any))::Bool
     if type === Function || type === Any || Base.isType(Base.unwrap_unionall(type))
         return false
     end
-    return type <: Function || get!(() -> !isempty(methods_of(index, type)), index.callable, type)
+    return type <: Function || methods_of(index, type) !== nothing
 end
 
 """
@@ -673,6 +699,8 @@ function follow!(graph::CodeGraph, queue::Vector{Any}, code::Code, index::Method
     while !isempty(queue)
         target = pop!(queue)
         connect!(graph, queue, graph.nodes[graph.numbers[target]], target, code, index)
+        # An interrupt reaches a task only where it yields, and this walk can take minutes.
+        yield()
     end
     return nothing
 end
@@ -697,7 +725,7 @@ can call. A method without one for this type can still run on another machine, s
 itself stands for it.
 """
 function connect!(graph::CodeGraph, queue::AbstractVector, node::Node, @nospecialize(type::Any), ::Code, index::MethodIndex)::Nothing
-    for method in methods_of(index, type)
+    for method in something(methods_of(index, type), ())
         compiled = false
         for instance in Base.specializations(method)
             if typeintersect(called_type(instance.specTypes), type) !== Union{}

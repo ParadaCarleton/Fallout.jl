@@ -511,6 +511,44 @@ end
     @test found == Base.IdSet{Any}([typeof(Fallout.git), typeof(sin), typeof(cos), Int, CompiledMap.constructor_type(Int)])
 end
 
+"""A callable whose type has a parameter, so that a test can ask for many types of it."""
+struct Held{T} end
+(held::Held)(x) = held
+
+@testset "a further type costs the walk no compilation" begin
+    CompiledMap = Fallout.CompiledMap
+    code = CompiledMap.Code(Fallout, Module[], Fallout.Located[], Fallout.StaticMap.placements_of(pwd(), Fallout.StaticMap.Definition[]), Base.get_world_counter())
+    index, method = CompiledMap.MethodIndex(code), only(methods(Held{Int}()))
+    index.named[Base.unwrap_unionall(Held).name] = [(; callable = CompiledMap.called_type(method.sig), method)]
+    for (wrapper, callable) in ((Held, true), (Set, false))
+        asked = [@timed CompiledMap.is_callable(index, wrapper{key}) for key in (Int8, Int16, Int32, Int64)]
+        @test all(answer -> answer.value == callable, asked)
+        # Julia counts the compiling of all tasks, so one quiet answer shows that a type needs none.
+        @test any(answer -> answer.compile_time == 0, asked)
+    end
+    @test CompiledMap.methods_of(index, Held{Int8}) == [method]
+    @test CompiledMap.methods_of(index, Set{Int8}) === nothing
+end
+
+@testset "an interrupt ends the walk" begin
+    CompiledMap = Fallout.CompiledMap
+    code = CompiledMap.Code(Fallout, Module[], Fallout.Located[], Fallout.StaticMap.placements_of(pwd(), Fallout.StaticMap.Definition[]), Base.get_world_counter())
+    graph, queue = CompiledMap.CodeGraph(IdDict{Any, Int}(), CompiledMap.Node[]), Any[]
+    foreach(type -> CompiledMap.node_number!(graph, queue, type), (typeof(sin), typeof(cos)))
+    index = CompiledMap.MethodIndex(code)
+    # Both tasks share this thread, so the walk stands at its first yield when this one goes on.
+    walk = @async CompiledMap.follow!(graph, queue, code, index)
+    yield()
+    yielded = !istaskdone(walk)
+    @test yielded
+    if yielded
+        schedule(walk, InterruptException(); error = true)
+        @test_throws TaskFailedException wait(walk)
+        @test walk.result isa InterruptException
+        @test length(queue) == 1
+    end
+end
+
 @testset "code that runs as a module loads is read in its own module" begin
     CompiledMap = Fallout.CompiledMap
     text = """
