@@ -1388,9 +1388,12 @@ end
     select_testsets(root, map, base, target; dependency_files = true)
 
 Select the map's testsets affected by the change from revision `base` to `target` (the
-working tree when `target` is empty). With `dependency_files = false` a changed `Project.toml`
-or `Manifest.toml` counts for nothing: the caller compares the packages itself, for instance to
-let a change that only adds one keep its skips. Rules, in the order they appear in the reasons:
+working tree when `target` is empty).
+
+With `dependency_files = false` a changed `Project.toml` or `Manifest.toml` does not run the full
+suite. It still selects the tests that name the file. The caller compares the packages itself.
+
+Rules, in the order they appear in the reasons:
 
   * full suite: a `Project.toml` or `Manifest.toml` changed, an `__init__`, or (unless the tests are an entry file) the runner
     or a file outside the sources that the runner names, other than a test file
@@ -1456,7 +1459,7 @@ function load_reasons(deltas::AbstractVector{Delta})::Vector{String}
     )
 end
 
-"The change set from revision `base` to `target` (the working tree when empty) under `map`, with or without its dependency files."
+"The change set from revision `base` to `target` (the working tree when empty) under `map`. See `select_testsets` for `dependency_files`."
 function change_set(
         root::AbstractString,
         map::CoverageMap,
@@ -1465,7 +1468,6 @@ function change_set(
         dependency_files::Bool = true,
     )::ChangeSet
     changes = file_changes(root, base, target)
-    dependency_files || filter!(change -> !dependency_file(change.path, map.sources, map.project), changes)
     old_snapshot = Snapshot(String(root), String(base))
     new_snapshot = Snapshot(String(root), String(target))
     old_tests = test_items(old_snapshot, map.layout)
@@ -1481,7 +1483,7 @@ function change_set(
         change.path in map.scripts ? :source : path_class(change.path, test_paths, test_dir, map.sources)
             for change in changes
     ]
-    full = full_suite_reasons(changes, map.sources, map.project)
+    full = dependency_files ? full_suite_reasons(changes, map.sources, map.project) : String[]
     if map.layout.kind != :entry
         # The runner decides how every suite or test item runs. An entry file can be its own runner.
         append!(
@@ -1498,7 +1500,9 @@ function change_set(
         # A comment counts too: a test can read the file's text. So a script that the map covers stays here.
         outside = [change.path for (change, class) in zip(changes, classes) if class != :source || change.path in map.scripts]
         files = collect(keys(naming_files(new_snapshot, map.sources, outside)))
-        append!(full, string.(runner_files(new_snapshot, map.runner, map.sources, test_paths, outside), " changed: the runner names it"))
+        # A runner that names the dependency files installs them.
+        run_by = filter(path -> dependency_files || !dependency_file(path, map.sources, map.project), outside)
+        append!(full, string.(runner_files(new_snapshot, map.runner, map.sources, test_paths, run_by), " changed: the runner names it"))
     end
     deltas = Union{Nothing, Delta}[
         isempty(full) && class in (:source, :test) ? file_delta(old_snapshot, new_snapshot, change) : nothing

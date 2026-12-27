@@ -974,17 +974,22 @@ end
     @test !dependency_file("pkg/src/data.toml", ["pkg/src"], ".")
 end
 
-@testset "a caller that compares the packages itself leaves out the dependency files" begin
+@testset "a caller that compares the packages itself still runs the tests that name a dependency file" begin
     root = mktempdir()
-    commit = fixture(root)
+    fixture(root)
+    # The runner installs the environment, and one test reads its file.
+    write_file(root, "test/retest.jl", "isfile(\"Project.toml\")\n")
+    write_file(root, "test/runtests.jl", replace(TESTS, "@test helper() == 1" => "@test !occursin(\"Q\", read(\"Project.toml\", String))"))
+    git_run(root, "add", "-A")
+    git_run(root, "commit", "-q", "-m", "name the project file")
     map = Fallout.read_map(joinpath(root, "map.toml"))
-    write_file(root, "Project.toml", "name = \"P\"\nversion = \"0.1.0\"\n[deps]\nQ = \"11111111-2222-3333-4444-555555555555\"\n")
-    @test !isempty(Fallout.select_testsets(root, map, commit, "").full)
-    without = Fallout.select_testsets(root, map, commit, ""; dependency_files = false)
-    @test isempty(without.full) && isempty(without.reasons)
-    # The edits beside it still select.
+    write_file(root, "Project.toml", "name = \"P\"\n[deps]\nQ = \"11111111-2222-3333-4444-555555555555\"\n")
+    @test !isempty(Fallout.select_testsets(root, map, "HEAD", "").full)
+    chosen = Fallout.select_testsets(root, map, "HEAD", ""; dependency_files = false)
+    @test isempty(chosen.full) && names_in(chosen) == ["helper user"]
+    # The edits beside it select as usual.
     write_file(root, "src/P.jl", replace(PACKAGE, "x + 1" => "x + 2"))
-    @test names_in(Fallout.select_testsets(root, map, commit, ""; dependency_files = false)) == ["runs f"]
+    @test names_in(Fallout.select_testsets(root, map, "HEAD", ""; dependency_files = false)) == ["helper user", "runs f"]
 end
 
 @testset "path options take the form git reports paths in" begin
