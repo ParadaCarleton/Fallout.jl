@@ -38,6 +38,25 @@ read_deep() = DEEP
 end
 const OUTER = Rules.make_deep()
 read_outer() = OUTER
+module Few
+export THRESHOLD
+few() = 3
+const THRESHOLD = few()
+end
+module Same
+export THRESHOLD
+same() = 3
+const THRESHOLD = same()
+end
+module Ambiguous
+using ..Few, ..Same
+read_threshold() = THRESHOLD
+end
+module Renamed
+import ..Ambiguous: THRESHOLD as BOUND
+const DOUBLED = 2BOUND
+read_doubled() = DOUBLED
+end
 helper() = 6
 uses_helper() = helper()
 const STATE = Ref(0)
@@ -217,6 +236,12 @@ end
 @testitem "named module" begin
     CompiledFixture.read_outer()
 end
+@testitem "equal constants" begin
+    CompiledFixture.Ambiguous.read_threshold()
+end
+@testitem "renamed constant" begin
+    CompiledFixture.Renamed.read_doubled()
+end
 @testitem "replaced" begin
     CompiledFixture.uses_helper()
 end
@@ -374,6 +399,8 @@ end
     @test !("eager()" in reach("plain"))
     @test "make_deep()" in reach("nested module")
     @test "make_deep()" in reach("named module")
+    @test all(issubset(["few()", "same()"], reach(name)) for name in ("equal constants", "renamed constant"))
+    @test isdisjoint(["few()", "same()"], reach("plain"))
     @test "default_handler()" in reach("registered")
     @test !("default_handler()" in reach("table"))
     @test "helper()" in reach("replaced")
