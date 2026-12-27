@@ -391,8 +391,10 @@ The tracked methods of callables of type `type`, those that take their keywords 
 A closure or a comprehension that captures `type` would compile again for each type.
 """
 function methods_of(index::MethodIndex, @nospecialize(type::Any))::Union{Nothing, Vector{Method}}
-    if haskey(index.matches, type)
-        return index.matches[type]
+    # `nothing` is an answer, so `missing` stands for a type that has none yet.
+    known = get(index.matches, type, missing)
+    if known !== missing
+        return known
     end
     found = Method[]
     matching!(found, index.general, type)
