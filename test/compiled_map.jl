@@ -300,6 +300,7 @@ function item_bodies(path::AbstractString)::Dict{String, Function}
 end
 
 @testset "a map from the code that a run of the suite compiled" begin
+    server_world = Base.get_world_counter()
     root = mktempdir()
     git_run(root, "init", "-q")
     workload = "f0000000-0000-4000-8000-000000000004"
@@ -330,7 +331,9 @@ end
         package, setups = [Base.invokelatest(getglobal, Main, :Shared)], milliseconds = Dict("plain" => 5), tests = "test", sources = ["./src"], runner = "test/runtests.jl",
         project = ".", commit = "HEAD", world = Base.get_world_counter(),
     )
-    build(chosen::AbstractDict{<:AbstractString, <:Function})::Nothing = Base.invokelatest(Fallout.CompiledMap.build, root, "maps/map.toml", chosen; options...)
+    # A server that started before the suite builds the map: its world holds none of the suite's modules.
+    build(chosen::AbstractDict{<:AbstractString, <:Function})::Nothing =
+        Base.invoke_in_world(server_world, Fallout.CompiledMap.build, root, "maps/map.toml", chosen; options...)
     @test_throws "has not run" build(bodies)
     foreach(Base.invokelatest, values(bodies))
     # Replace a method after the body that calls it: its old edges must count.
