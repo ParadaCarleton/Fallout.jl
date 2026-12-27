@@ -399,8 +399,9 @@ function methods_of(index::MethodIndex, @nospecialize(type::Any))::Union{Nothing
     found = Method[]
     matching!(found, index.general, type)
     for name in callable_names(type)
-        if haskey(index.named, name)
-            matching!(found, index.named[name], type)
+        listed = get(index.named, name, nothing)
+        if listed !== nothing
+            matching!(found, listed, type)
         end
     end
     return index.matches[type] = isempty(found) ? nothing : found
