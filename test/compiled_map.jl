@@ -582,3 +582,43 @@ end
     @test CompiledMap.stands_in(only(loaded[:LIMIT]), ["Outer", "Inner"])
     @test !CompiledMap.stands_in(only(loaded[:LIMIT]), ["Outer", "Other"])
 end
+
+"""Modules that export an equal constant; `Both` uses two of them."""
+module EqualConstants
+    module First
+        export LIMIT, ONLY
+        const LIMIT = 3
+        const ONLY = 4
+    end
+    module Second
+        export LIMIT
+        const LIMIT = 3
+    end
+    module Passing
+        using ..First
+        export LIMIT
+    end
+    module Both
+        using ..First, ..Second
+        own() = 1
+    end
+    module Through
+        import ..Both: LIMIT as RENAMED
+    end
+    module OneSource
+        using ..First, ..Passing
+    end
+end
+
+@testset "a constant that several modules export has an assignment in each" begin
+    (; First, Second, Both, Through, OneSource) = EqualConstants
+    assigned(home, name) = Set(Fallout.CompiledMap.assignments(home, name))
+    both = Set([(; owner = First, name = :LIMIT), (; owner = Second, name = :LIMIT)])
+    @test Both.LIMIT == 3
+    @test_throws "multiple modules" Base.binding_module(Both, :LIMIT)
+    @test assigned(Both, :LIMIT) == both
+    @test assigned(Through, :RENAMED) == both
+    @test assigned(OneSource, :LIMIT) == Set([(; owner = First, name = :LIMIT)])
+    @test assigned(Both, :ONLY) == Set([(; owner = First, name = :ONLY)])
+    @test assigned(Both, :own) == Set([(; owner = Both, name = :own)])
+end

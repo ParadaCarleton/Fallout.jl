@@ -552,6 +552,39 @@ function stands_in(item::Fallout.Item, path::AbstractVector{<:AbstractString})::
     return length(opened) <= length(path) && opened == path[(end - length(opened) + 1):end]
 end
 
+"""A name in the module that assigns it."""
+const Assignment = @NamedTuple{owner::Module, name::Symbol}
+
+"""
+    assignments(home, name)
+
+The assignments that give `name` of module `home` its value, through each import on the way.
+Modules can export equal constants, and a module that uses several of them takes the value of
+none in particular. Then every one of them counts, where `Base.binding_module` throws.
+"""
+function assignments(home::Module, name::Symbol)::Vector{Assignment}
+    first_binding = (; owner = home, name)
+    seen, queue, found = Set([first_binding]), [first_binding], Assignment[]
+    while !isempty(queue)
+        binding = pop!(queue)
+        partition = Base.lookup_binding_partition(Base.tls_world_age(), GlobalRef(binding.owner, binding.name))
+        sources = Assignment[]
+        if Base.binding_kind(partition) == Base.PARTITION_KIND_IMPLICIT_CONST
+            used = ccall(:jl_module_usings, Any, (Any,), binding.owner)::Vector{Any}
+            append!(sources, ((; owner, binding.name) for owner in used if Base.isexported(owner, binding.name)))
+        elseif Base.is_some_binding_imported(Base.binding_kind(partition))
+            origin = (Base.partition_restriction(partition)::Core.Binding).globalref
+            push!(sources, (; owner = origin.mod, name = origin.name))
+        end
+        isempty(sources) && push!(found, binding)
+        for source in Iterators.filter(!in(seen), sources)
+            push!(seen, source)
+            push!(queue, source)
+        end
+    end
+    return found
+end
+
 """
     load_mentions!(found, code, home, name)
 
@@ -560,10 +593,9 @@ Other names that such code assigns lead on to their own code.
 The module that owns the assignment gives each name its meaning. So do the modules that the
 assignment names (`Rules.make()`).
 """
-load_mentions!(found::Base.IdSet{Any}, code::Code, home::Module, name::Symbol)::Nothing =
-    load_mentions!(found, code, (; owner = Base.binding_module(home, name), name))
-function load_mentions!(found::Base.IdSet{Any}, code::Code, first_binding::@NamedTuple{owner::Module, name::Symbol})::Nothing
-    seen, queue = Set([first_binding]), [first_binding]
+function load_mentions!(found::Base.IdSet{Any}, code::Code, home::Module, name::Symbol)::Nothing
+    queue = assignments(home, name)
+    seen = Set(queue)
     while !isempty(queue)
         binding = pop!(queue)
         identifiers = load_identifiers(code, binding.owner, binding.name)
@@ -576,8 +608,7 @@ function load_mentions!(found::Base.IdSet{Any}, code::Code, first_binding::@Name
                     push!(places, named)
                 end
             elseif haskey(code.loaded, identifier)
-                next = (; owner = Base.binding_module(place, identifier), name = identifier)
-                if !(next in seen)
+                for next in Iterators.filter(!in(seen), assignments(place, identifier))
                     push!(seen, next)
                     push!(queue, next)
                 end
