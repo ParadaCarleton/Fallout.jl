@@ -384,11 +384,29 @@ function MethodIndex(code::Code)::MethodIndex
     return index
 end
 
-"""The tracked methods of callables of type `type`, those that take their keywords included."""
+"""
+The tracked methods of callables of type `type`, those that take their keywords included.
+A closure or a comprehension that captures `type` would compile again for each type.
+"""
 function methods_of(index::MethodIndex, @nospecialize(type::Any))::Vector{Method}
-    lists = [index.general]
-    append!(lists, [index.named[name] for name in callable_names(type) if haskey(index.named, name)])
-    return Method[method for listed in lists for (; callable, method) in listed if typeintersect(callable, type) !== Union{}]
+    found = Method[]
+    matching!(found, index.general, type)
+    for name in callable_names(type)
+        if haskey(index.named, name)
+            matching!(found, index.named[name], type)
+        end
+    end
+    return found
+end
+
+"""Add the methods among `listed` whose callable can have type `type` to `found`."""
+function matching!(found::Vector{Method}, listed::Vector{IndexedMethod}, @nospecialize(type::Any))::Nothing
+    for (; callable, method) in listed
+        if typeintersect(callable, type) !== Union{}
+            push!(found, method)
+        end
+    end
+    return nothing
 end
 
 """
@@ -401,7 +419,14 @@ function is_callable(index::MethodIndex, @nospecialize(type::Any))::Bool
     if type === Function || type === Any || Base.isType(Base.unwrap_unionall(type))
         return false
     end
-    return type <: Function || get!(() -> !isempty(methods_of(index, type)), index.callable, type)
+    if type <: Function
+        return true
+    end
+    known = get(index.callable, type, nothing)
+    if known !== nothing
+        return known
+    end
+    return index.callable[type] = !isempty(methods_of(index, type))
 end
 
 """
