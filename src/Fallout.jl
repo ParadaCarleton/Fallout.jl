@@ -1369,8 +1369,11 @@ const PACKAGE_TABLES = ("deps", "weakdeps", "extras", "sources", "compat", "exte
 "Whether the change of a dependency file touches only what it says about packages, which is all that a manifest says."
 function only_packages(old_snapshot::Snapshot, new_snapshot::Snapshot, change::FileChange)::Bool
     basename(change.path) == "Project.toml" || return true
-    settings(snapshot::Snapshot, present::Bool)::Dict{String, Any} =
-        filter(!in(PACKAGE_TABLES) ∘ first, present ? TOML.parse(read_file(snapshot, change.path)) : Dict{String, Any}())
+    "The other tables as text, since `1 == 1.0`."
+    function settings(snapshot::Snapshot, present::Bool)::String
+        tables = present ? TOML.parse(read_file(snapshot, change.path)) : Dict{String, Any}()
+        return sprint((io, others) -> TOML.print(io, others; sorted = true), filter(!in(PACKAGE_TABLES) ∘ first, tables))
+    end
     return settings(old_snapshot, change.status != :added) == settings(new_snapshot, change.status != :deleted)
 end
 
