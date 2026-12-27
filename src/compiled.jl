@@ -699,6 +699,8 @@ function follow!(graph::CodeGraph, queue::Vector{Any}, code::Code, index::Method
     while !isempty(queue)
         target = pop!(queue)
         connect!(graph, queue, graph.nodes[graph.numbers[target]], target, code, index)
+        # An interrupt reaches a task only where it yields, and this walk can take minutes.
+        yield()
     end
     return nothing
 end

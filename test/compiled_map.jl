@@ -530,6 +530,18 @@ struct Held{T} end
     @test CompiledMap.methods_of(index, Set{Int8}) === nothing
 end
 
+@testset "an interrupt ends the walk" begin
+    CompiledMap = Fallout.CompiledMap
+    code = CompiledMap.Code(Fallout, Module[], Fallout.Located[], Fallout.StaticMap.placements_of(pwd(), Fallout.StaticMap.Definition[]), Base.get_world_counter())
+    graph, queue = CompiledMap.CodeGraph(IdDict{Any, Int}(), CompiledMap.Node[]), Any[]
+    foreach(type -> CompiledMap.node_number!(graph, queue, type), (typeof(sin), typeof(cos)))
+    walk = current_task()
+    # This task runs only once the walk yields.
+    @async schedule(walk, InterruptException(); error = true)
+    @test_throws InterruptException CompiledMap.follow!(graph, queue, code, CompiledMap.MethodIndex(code))
+    @test length(queue) == 1
+end
+
 @testset "code that runs as a module loads is read in its own module" begin
     CompiledMap = Fallout.CompiledMap
     text = """
