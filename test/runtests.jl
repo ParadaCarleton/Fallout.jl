@@ -990,6 +990,9 @@ end
     # The edits beside it select as usual.
     write_file(root, "src/P.jl", replace(PACKAGE, "x + 1" => "x + 2"))
     @test names_in(Fallout.select_testsets(root, map, "HEAD", ""; dependency_files = false)) == ["helper user", "runs f"]
+    # The runner can read a table that names no package, such as a tolerance.
+    write_file(root, "Project.toml", "name = \"P\"\n[tests]\ntolerance = 1\n")
+    @test Fallout.select_testsets(root, map, "HEAD", ""; dependency_files = false).full == ["Project.toml changed: the runner names it"]
 end
 
 @testset "path options take the form git reports paths in" begin

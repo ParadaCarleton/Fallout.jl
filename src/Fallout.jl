@@ -1363,6 +1363,17 @@ function dependency_file(
     return named && placed
 end
 
+"The tables of a `Project.toml` that choose the packages. A runner can read any other one as a setting of the suite."
+const PACKAGE_TABLES = ("deps", "weakdeps", "extras", "sources", "compat", "extensions", "targets", "workspace")
+
+"Whether the change of a dependency file touches only what it says about packages, which is all that a manifest says."
+function only_packages(old_snapshot::Snapshot, new_snapshot::Snapshot, change::FileChange)::Bool
+    basename(change.path) == "Project.toml" || return true
+    settings(snapshot::Snapshot, present::Bool)::Dict{String, Any} =
+        filter(!in(PACKAGE_TABLES) ∘ first, present ? TOML.parse(read_file(snapshot, change.path)) : Dict{String, Any}())
+    return settings(old_snapshot, change.status != :added) == settings(new_snapshot, change.status != :deleted)
+end
+
 function path_class(
         path::AbstractString,
         test_paths::AbstractSet{String},
@@ -1500,8 +1511,9 @@ function change_set(
         # A comment counts too: a test can read the file's text. So a script that the map covers stays here.
         outside = [change.path for (change, class) in zip(changes, classes) if class != :source || change.path in map.scripts]
         files = collect(keys(naming_files(new_snapshot, map.sources, outside)))
-        # A runner that names the dependency files installs them.
-        run_by = filter(path -> dependency_files || !dependency_file(path, map.sources, map.project), outside)
+        installed = dependency_files ? String[] :
+            [change.path for change in changes if dependency_file(change.path, map.sources, map.project) && only_packages(old_snapshot, new_snapshot, change)]
+        run_by = setdiff(outside, installed)
         append!(full, string.(runner_files(new_snapshot, map.runner, map.sources, test_paths, run_by), " changed: the runner names it"))
     end
     deltas = Union{Nothing, Delta}[
