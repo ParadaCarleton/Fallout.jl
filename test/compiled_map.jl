@@ -38,6 +38,25 @@ read_deep() = DEEP
 end
 const OUTER = Rules.make_deep()
 read_outer() = OUTER
+module Few
+export THRESHOLD
+few() = 3
+const THRESHOLD = few()
+end
+module Same
+export THRESHOLD
+same() = 3
+const THRESHOLD = same()
+end
+module Ambiguous
+using ..Few, ..Same
+read_threshold() = THRESHOLD
+end
+module Renamed
+import ..Ambiguous: THRESHOLD as BOUND
+const DOUBLED = 2BOUND
+read_doubled() = DOUBLED
+end
 helper() = 6
 uses_helper() = helper()
 const STATE = Ref(0)
@@ -217,6 +236,12 @@ end
 @testitem "named module" begin
     CompiledFixture.read_outer()
 end
+@testitem "equal constants" begin
+    CompiledFixture.Ambiguous.read_threshold()
+end
+@testitem "renamed constant" begin
+    CompiledFixture.Renamed.read_doubled()
+end
 @testitem "replaced" begin
     CompiledFixture.uses_helper()
 end
@@ -374,6 +399,8 @@ end
     @test !("eager()" in reach("plain"))
     @test "make_deep()" in reach("nested module")
     @test "make_deep()" in reach("named module")
+    @test all(issubset(["few()", "same()"], reach(name)) for name in ("equal constants", "renamed constant"))
+    @test isdisjoint(["few()", "same()"], reach("plain"))
     @test "default_handler()" in reach("registered")
     @test !("default_handler()" in reach("table"))
     @test "helper()" in reach("replaced")
@@ -581,4 +608,44 @@ end
     @test !CompiledMap.stands_in(only(loaded[:SEEDED]), ["Main", "Container", "Shared"])
     @test CompiledMap.stands_in(only(loaded[:LIMIT]), ["Outer", "Inner"])
     @test !CompiledMap.stands_in(only(loaded[:LIMIT]), ["Outer", "Other"])
+end
+
+"""Modules that export an equal constant; `Both` uses two of them."""
+module EqualConstants
+    module First
+        export LIMIT, ONLY
+        const LIMIT = 3
+        const ONLY = 4
+    end
+    module Second
+        export LIMIT
+        const LIMIT = 3
+    end
+    module Passing
+        using ..First
+        export LIMIT
+    end
+    module Both
+        using ..First, ..Second
+        own() = 1
+    end
+    module Through
+        import ..Both: LIMIT as RENAMED
+    end
+    module OneSource
+        using ..First, ..Passing
+    end
+end
+
+@testset "a constant that several modules export has an assignment in each" begin
+    (; First, Second, Both, Through, OneSource) = EqualConstants
+    assigned(home, name) = Set(Fallout.CompiledMap.assignments(home, name))
+    both = Set([(; owner = First, name = :LIMIT), (; owner = Second, name = :LIMIT)])
+    @test Both.LIMIT == 3
+    @test_throws "multiple modules" Base.binding_module(Both, :LIMIT)
+    @test assigned(Both, :LIMIT) == both
+    @test assigned(Through, :RENAMED) == both
+    @test assigned(OneSource, :LIMIT) == Set([(; owner = First, name = :LIMIT)])
+    @test assigned(Both, :ONLY) == Set([(; owner = First, name = :ONLY)])
+    @test assigned(Both, :own) == Set([(; owner = Both, name = :own)])
 end

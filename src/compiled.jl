@@ -213,7 +213,7 @@ load. They run before each testset that names the setup.
 function setup_calls(code::Code, setup::Module)::Base.IdSet{Any}
     found, name = Base.IdSet{Any}(), nameof(setup)
     for home in inner_modules([setup])
-        load_mentions!(found, code, (; owner = home, name))
+        load_mentions!(found, code, Assignment[(; owner = home, name)])
         for item in get(Vector{Fallout.Item}, code.loaded, name)
             if in_setup(item) && item.name == String(name) && stands_in(item, String.(collect(fullname(home))))
                 own_macros!(found, code, home, Meta.parseall(item.text))
@@ -552,6 +552,57 @@ function stands_in(item::Fallout.Item, path::AbstractVector{<:AbstractString})::
     return length(opened) <= length(path) && opened == path[(end - length(opened) + 1):end]
 end
 
+"""A name in the module that assigns it."""
+const Assignment = @NamedTuple{owner::Module, name::Symbol}
+
+"""
+    imported(binding)
+
+The binding that `binding` names after each import of one origin, and whether it is a constant
+that modules in use export. Such a constant has no single origin.
+"""
+function imported(binding::Assignment)::@NamedTuple{binding::Assignment, exported::Bool}
+    partition = lookup(binding)
+    while Base.is_some_binding_imported(Base.binding_kind(partition))
+        origin = (Base.partition_restriction(partition)::Core.Binding).globalref
+        binding = (; owner = origin.mod, name = origin.name)
+        partition = lookup(binding)
+    end
+    return (; binding, exported = Base.binding_kind(partition) == Base.PARTITION_KIND_IMPLICIT_CONST)
+end
+
+"""What `binding` names in the current world."""
+lookup(binding::Assignment)::Core.BindingPartition =
+    Base.lookup_binding_partition(Base.tls_world_age(), GlobalRef(binding.owner, binding.name))
+
+"""
+    assignments(home, name)
+
+The assignments that give `name` of module `home` its value, through each import on the way.
+Modules can export equal constants, and a module that uses several of them takes the value of
+none in particular. Then every one of them counts, where `Base.binding_module` throws.
+"""
+function assignments(home::Module, name::Symbol)::Vector{Assignment}
+    (; binding, exported) = imported((; owner = home, name))
+    if !exported
+        return [binding]
+    end
+    found, seen, queue = Assignment[], Set([binding]), [binding]
+    while !isempty(queue)
+        (; owner, name) = pop!(queue)
+        for used in ccall(:jl_module_usings, Any, (Any,), owner)::Vector{Any}
+            if Base.isexported(used, name)
+                source = imported((; owner = used, name))
+                if !(source.binding in seen)
+                    push!(seen, source.binding)
+                    push!(source.exported ? queue : found, source.binding)
+                end
+            end
+        end
+    end
+    return found
+end
+
 """
     load_mentions!(found, code, home, name)
 
@@ -561,9 +612,9 @@ The module that owns the assignment gives each name its meaning. So do the modul
 assignment names (`Rules.make()`).
 """
 load_mentions!(found::Base.IdSet{Any}, code::Code, home::Module, name::Symbol)::Nothing =
-    load_mentions!(found, code, (; owner = Base.binding_module(home, name), name))
-function load_mentions!(found::Base.IdSet{Any}, code::Code, first_binding::@NamedTuple{owner::Module, name::Symbol})::Nothing
-    seen, queue = Set([first_binding]), [first_binding]
+    load_mentions!(found, code, assignments(home, name))
+function load_mentions!(found::Base.IdSet{Any}, code::Code, starts::AbstractVector{Assignment})::Nothing
+    seen, queue = Set(starts), copy(starts)
     while !isempty(queue)
         binding = pop!(queue)
         identifiers = load_identifiers(code, binding.owner, binding.name)
@@ -575,11 +626,12 @@ function load_mentions!(found::Base.IdSet{Any}, code::Code, first_binding::@Name
                 if in_code(code, named) && !(named in places)
                     push!(places, named)
                 end
-            elseif haskey(code.loaded, identifier)
-                next = (; owner = Base.binding_module(place, identifier), name = identifier)
-                if !(next in seen)
-                    push!(seen, next)
-                    push!(queue, next)
+            else
+                for next in assignments(place, identifier)
+                    if haskey(code.loaded, next.name) && !(next in seen)
+                        push!(seen, next)
+                        push!(queue, next)
+                    end
                 end
             end
         end
