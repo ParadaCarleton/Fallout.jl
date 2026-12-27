@@ -535,11 +535,18 @@ end
     code = CompiledMap.Code(Fallout, Module[], Fallout.Located[], Fallout.StaticMap.placements_of(pwd(), Fallout.StaticMap.Definition[]), Base.get_world_counter())
     graph, queue = CompiledMap.CodeGraph(IdDict{Any, Int}(), CompiledMap.Node[]), Any[]
     foreach(type -> CompiledMap.node_number!(graph, queue, type), (typeof(sin), typeof(cos)))
-    walk = current_task()
-    # This task runs only once the walk yields.
-    @async schedule(walk, InterruptException(); error = true)
-    @test_throws InterruptException CompiledMap.follow!(graph, queue, code, CompiledMap.MethodIndex(code))
-    @test length(queue) == 1
+    index = CompiledMap.MethodIndex(code)
+    # Both tasks share this thread, so the walk stands at its first yield when this one goes on.
+    walk = @async CompiledMap.follow!(graph, queue, code, index)
+    yield()
+    yielded = !istaskdone(walk)
+    @test yielded
+    if yielded
+        schedule(walk, InterruptException(); error = true)
+        @test_throws TaskFailedException wait(walk)
+        @test walk.result isa InterruptException
+        @test length(queue) == 1
+    end
 end
 
 @testset "code that runs as a module loads is read in its own module" begin
