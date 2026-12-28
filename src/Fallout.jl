@@ -1684,10 +1684,12 @@ The text of `located` without its `include("file.jl")` calls that load one of `p
 names that file alone, and a file elsewhere with the same name is another one.
 """
 function without_includes(located::Located, paths::AbstractSet{<:AbstractString})::String
-    return replace(located.item.text, r"(?<![\w.])include\(\s*\"([^\"$\\]+)\"\s*\)" => call -> begin
-        written = match(r"\"(.+)\"", call)[1]
-        normpath(joinpath(dirname(located.path), written)) in paths ? "" : call
-    end)
+    return replace(
+        located.item.text, r"(?<![\w.])include\(\s*\"([^\"$\\]+)\"\s*\)" => call -> begin
+            written = match(r"\"(.+)\"", call)[1]
+            normpath(joinpath(dirname(located.path), written)) in paths ? "" : call
+        end
+    )
 end
 
 "Whether a folder of a written path is relative or computed."
