@@ -1480,9 +1480,9 @@ function load_reasons(deltas::AbstractVector{Delta})::Vector{String}
     )
 end
 
-"Whether `delta` touches a top-level statement that defines no name, such as `ENV[\"LIMIT\"] = 1`. No map tells who reads its effect."
+"Whether `delta` touches a top-level statement that defines no name, such as `ENV[\"LIMIT\"] = 1` or an `include`. No map tells who reads its effect."
 has_effects(delta::Delta)::Bool =
-    any(item -> item.kind in (:binding, :other) && !import_item(item) && isempty(item.keys), vcat(delta.old_hit, delta.new_hit))
+    any(item -> item.kind == :include || item.kind in (:binding, :other) && !import_item(item) && isempty(item.keys), vcat(delta.old_hit, delta.new_hit))
 
 "The change set from revision `base` to `target` (the working tree when empty) under `map`. See `select_testsets` for `dependency_files`."
 function change_set(
@@ -1950,6 +1950,7 @@ function select_deltas(
             if names_file(text, file)
             for name in (located.path in package_paths ? keys(map.testsets) : running(map, located.path))
     ]
+    append!(included, [name => "runs `$path`, whose load changed" for path in intersect(map.scripts, loose) for name in running(map, path)])
     file_reasons = Pair{String, String}[
         reason
             for located in old_sources

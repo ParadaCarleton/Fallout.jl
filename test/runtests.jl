@@ -836,7 +836,8 @@ end
     @test selected_names(root, "data/unread.csv", "1", "2") == ["rows"]
     @test selected_names(root, "scripts/reader.jl", "read(", "readlines(") == ["rows"]
     # No map tells who reads the effect of a statement that defines nothing.
-    @test selected_names(root, "scripts/reader.jl", "= 1", "= 2") == ["f"]
+    @test selected_names(root, "scripts/reader.jl", "= 1", "= 2") == ["f", "rows"]
+    @test selected_names(root, "scripts/helper.jl", "include(\"limits.jl\")", "include(\"inner.jl\")") == ["f"]
 end
 
 @testset "a file with the name of one that the package includes is another file" begin
