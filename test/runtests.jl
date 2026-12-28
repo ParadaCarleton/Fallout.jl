@@ -813,6 +813,66 @@ end
     @test isempty(names_in(Fallout.select_edit(restored, "src/P.jl", source)))
 end
 
+@testset "a covered script's includes reach the testsets that run its functions" begin
+    root = mktempdir()
+    test_item_fixture(root)
+    # A runner can load a helper that no test names.
+    write_file(root, "scripts/helper.jl", "include(\"limits.jl\")\ninclude(\"reader.jl\")\nrun_case() = LIMIT\n")
+    write_file(root, "scripts/limits.jl", "const LIMIT = 1\n")
+    write_file(root, "scripts/reader.jl", "ENV[\"FALLOUT_LIMIT\"] = 1\nunread() = read(\"data/unread.csv\")\nparsed() = read(\"data/sample.jl\")\n")
+    write_file(root, "data/sample.jl", "sample() = 1\n")
+    git_run(root, "add", "-A")
+    git_run(root, "commit", "-q", "-m", "helper")
+    commit = strip(git_run(root, "rev-parse", "HEAD"))
+    with_helper = replace(
+        read(joinpath(root, "map.toml"), String), r"commit = \"\w+\"" => "commit = \"$commit\"",
+        "sources = [\"src\"]" => "sources = [\"src\"]\nscripts = [\"scripts/helper.jl\", \"scripts/reader.jl\"]",
+        "[definitions]\n" => "[definitions]\n\"scripts/helper.jl\" = [\"run_case()\"]\n\"scripts/reader.jl\" = [\"unread()\", \"parsed()\"]\n",
+        "functions = { \"src/P.jl\" = \"1\" }" => "functions = { \"src/P.jl\" = \"1\", \"scripts/helper.jl\" = \"1\" }",
+        "functions = { \"src/P.jl\" = \"2\" }" => "functions = { \"src/P.jl\" = \"2\", \"scripts/reader.jl\" = \"1\" }",
+    )
+    write_file(root, "map.toml", with_helper)
+    @test selected_names(root, "scripts/limits.jl", "LIMIT = 1", "LIMIT = 2") == ["f"]
+    # The testsets that run `unread` read the data. The include of its file does not.
+    @test selected_names(root, "data/unread.csv", "1", "2") == ["rows"]
+    @test selected_names(root, "scripts/reader.jl", "read(", "readlines(") == ["rows"]
+    # A script that names a changed `.jl` file can include it, so its includers count. Its own load is as before.
+    @test selected_names(root, "data/sample.jl", "sample() = 1", "sample() = 2") == ["f"]
+    # No map tells who reads the effect of a statement that defines nothing.
+    @test selected_names(root, "scripts/reader.jl", "= 1", "= 2") == ["f", "rows"]
+    @test selected_names(root, "scripts/helper.jl", "include(\"limits.jl\")", "include(\"inner.jl\")") == ["f"]
+end
+
+@testset "a file with the name of one that the package includes is another file" begin
+    root = mktempdir()
+    test_item_fixture(root)
+    write_file(root, "src/P.jl", replace(read(joinpath(root, "src/P.jl"), String), "__init__() = nothing" => "__init__() = nothing\ninclude(\"inner.jl\")"))
+    write_file(root, "src/inner.jl", "own() = 1\n")
+    git_run(root, "add", "-A")
+    git_run(root, "commit", "-q", "-m", "own")
+    commit = strip(git_run(root, "rev-parse", "HEAD"))
+    write_file(root, "map.toml", replace(read(joinpath(root, "map.toml"), String), r"commit = \"\w+\"" => "commit = \"$commit\""))
+    @test selected_names(root, "scripts/inner.jl", "inner() = 1", "inner() = 2") == ["package script", "script"]
+
+    # A package that defines its own `include`, or an alias of that name, can load the file from anywhere.
+    plain = read(joinpath(root, "src/P.jl"), String)
+    for own in ("include(path::String) = Base.include(P, joinpath(\"../scripts\", path))", "const include = load_from_scripts")
+        write_file(root, "src/P.jl", replace(plain, "f(x) = x + 1" => "$own\nf(x) = x + 1"))
+        git_run(root, "commit", "-qam", "own include")
+        commit = strip(git_run(root, "rev-parse", "HEAD"))
+        write_file(root, "map.toml", replace(read(joinpath(root, "map.toml"), String), r"commit = \"\w+\"" => "commit = \"$commit\""))
+        @test length(selected_names(root, "scripts/inner.jl", "inner() = 1", "inner() = 2")) == 9
+    end
+
+    # An include that no covered source answers can load any file of its name.
+    located(text::AbstractString)::Fallout.Located = Fallout.Located("src/P.jl", only(Fallout.source_items(text, "src/P.jl")))
+    paths = Set(["src/P.jl", "src/inner.jl"])
+    @test isempty(Fallout.without_includes(located("include(\"inner.jl\")"), paths))
+    for text in ("include(\"absent.jl\")", "include(\"\$folder/inner.jl\")", "Base.include(P, \"inner.jl\")", "include(joinpath(folder, \"inner.jl\"))")
+        @test Fallout.without_includes(located(text), paths) == text
+    end
+end
+
 @testset "a changed file selects the tests whose code names it" begin
     root = mktempdir()
     test_item_fixture(root)
@@ -835,6 +895,12 @@ end
     commit = strip(git_run(root, "rev-parse", "HEAD"))
     map_text = read(joinpath(root, "map.toml"), String)
     write_file(root, "map.toml", replace(map_text, r"commit = \"\w+\"" => "commit = \"$commit\""))
+    @test length(selected_names(root, "scripts/loaded.jl", "loaded() = 1", "loaded() = 2")) == 9
+
+    # A map that covers the scripts still tells the package's includes from a script's.
+    covering_scripts = replace(read(joinpath(root, "map.toml"), String), "sources = [\"src\"]" => "sources = [\"src\"]\nscripts = [\"scripts/inner.jl\", \"scripts/loaded.jl\", \"scripts/outer.jl\"]")
+    write_file(root, "map.toml", covering_scripts)
+    @test selected_names(root, "scripts/inner.jl", "inner() = 1", "inner() = 2") == ["package script", "script"]
     @test length(selected_names(root, "scripts/loaded.jl", "loaded() = 1", "loaded() = 2")) == 9
 
     # A build or a refresh sees the same files.

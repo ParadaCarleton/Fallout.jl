@@ -935,6 +935,11 @@ function covering(map::CoverageMap, path::AbstractString, item::Item)::Vector{St
     )
 end
 
+"Names of the map's testsets that executed a function of the file `path`."
+function running(map::CoverageMap, path::AbstractString)::Vector{String}
+    return sort!([name for (name, entry) in map.testsets if !isempty(get(entry.functions, path, Set{String}()))])
+end
+
 # ---------------------------------------------------------------------------------------
 # Selection
 # ---------------------------------------------------------------------------------------
@@ -1441,7 +1446,8 @@ end
 """
 The change from one tree to another as a selection reads it. Each changed file has a class, and
 a delta unless the change runs the full suite. `files` are the changed files outside the
-sources, with the scripts that name them (`naming_files`). `full` lists the reasons to run the
+sources, with the scripts that name them (`naming_files`), and `loose` those of them that code
+leads to which no delta explains: a changed file itself, or what names a changed `.jl` file. `full` lists the reasons to run the
 full suite.
 """
 struct ChangeSet
@@ -1452,6 +1458,7 @@ struct ChangeSet
     new_snapshot::Snapshot
     new_tests::Vector{Located}
     files::Vector{String}
+    loose::Vector{String}
     full::Vector{String}
 end
 
@@ -1472,6 +1479,10 @@ function load_reasons(deltas::AbstractVector{Delta})::Vector{String}
         ]
     )
 end
+
+"Whether `delta` touches a top-level statement that defines no name, such as `ENV[\"LIMIT\"] = 1` or an `include`. No map tells who reads its effect."
+has_effects(delta::Delta)::Bool =
+    any(item -> item.kind == :include || item.kind in (:binding, :other) && !import_item(item) && isempty(item.keys), vcat(delta.old_hit, delta.new_hit))
 
 "The change set from revision `base` to `target` (the working tree when empty) under `map`. See `select_testsets` for `dependency_files`."
 function change_set(
@@ -1509,11 +1520,12 @@ function change_set(
             ],
         )
     end
-    files = String[]
+    files, origins = String[], Dict{String, Set{String}}()
     if isempty(full)
         # A comment counts too: a test can read the file's text. So a script that the map covers stays here.
         outside = [change.path for (change, class) in zip(changes, classes) if class != :source || change.path in map.scripts]
-        files = collect(keys(naming_files(new_snapshot, map.sources, outside)))
+        origins = naming_files(new_snapshot, map.sources, outside)
+        files = collect(keys(origins))
         installed = dependency_files ? String[] :
             [change.path for change in changes if dependency_file(change.path, map.sources, map.project) && only_packages(old_snapshot, new_snapshot, change)]
         run_by = setdiff(outside, installed)
@@ -1523,7 +1535,9 @@ function change_set(
         isempty(full) && class in (:source, :test) ? file_delta(old_snapshot, new_snapshot, change) : nothing
             for (change, class) in zip(changes, classes)
     ]
-    return ChangeSet(changes, classes, deltas, old_snapshot, new_snapshot, new_tests, files, full)
+    explained = Set(delta.path for delta in deltas if !isnothing(delta) && !has_effects(delta))
+    loose = [file for (file, changed) in origins if any(path -> path == file || endswith(path, ".jl"), setdiff(changed, explained))]
+    return ChangeSet(changes, classes, deltas, old_snapshot, new_snapshot, new_tests, files, loose, full)
 end
 
 "The selection of a change set that runs the full suite: every runnable testset, for each of the reasons `full`."
@@ -1679,6 +1693,19 @@ function names_file(text::AbstractString, path::AbstractString)::Bool
     end
 end
 
+"""
+The text of `located` without its `include("file.jl")` calls that load one of `paths`. Such a call
+names that file alone, and a file elsewhere with the same name is another one.
+"""
+function without_includes(located::Located, paths::AbstractSet{<:AbstractString})::String
+    return replace(
+        located.item.text, r"(?<![\w.])include\(\s*\"[^\"$\\]+\"\s*\)" => call -> begin
+            written = split(call, '"')[2]
+            slashed(normpath(joinpath(dirname(located.path), written))) in paths ? "" : call
+        end
+    )
+end
+
 "Whether a folder of a written path is relative or computed."
 relative_part(part::AbstractString)::Bool = part in (".", "..") || startswith(part, '$')
 
@@ -1785,21 +1812,22 @@ function select_change_set(
     end
     test_deltas = Delta[set.deltas[index] for index in kept if set.classes[index] == :test]
     any_jl = any(endswith(set.changes[index].path, ".jl") for index in kept) || (edit !== nothing && edited)
-    return select_deltas(context, source_deltas, test_deltas, set.files, any_jl)
+    return select_deltas(context, source_deltas, test_deltas, set.files, set.loose, any_jl)
 end
 
 """
-    select_deltas(context, source_deltas, test_deltas, files, any_jl)
+    select_deltas(context, source_deltas, test_deltas, files, loose, any_jl)
 
 The selection for a change that is not a full-suite one, by the rules of `select_testsets`.
-`files` are the other files it changes (`naming_files`). `any_jl` tells whether it changes any
-`.jl` file.
+`files` are the other files it changes, and `loose` those that no delta explains (`ChangeSet`).
+`any_jl` tells whether it changes any `.jl` file.
 """
 function select_deltas(
         context::SelectionContext,
         source_deltas::AbstractVector{Delta},
         test_deltas::AbstractVector{Delta},
         files::AbstractVector{<:AbstractString},
+        loose::AbstractVector{<:AbstractString},
         any_jl::Bool,
     )::Selection
     map = context.map
@@ -1904,15 +1932,25 @@ function select_deltas(
             for key in binding_keys(binder.item)
     ]
     source_names = name_closure(union(source_seeds, named_in_binding), source_binders)
-    # The package's load runs the files its sources include.
-    included = Pair{String, String}[
-        name => string("the package includes changed file `", file, "` (", describe_item(located.path, located.item), ")")
+    # The package's load runs the files its sources include. A script's includes run for the testsets that run its functions;
+    # a delta selects by itself.
+    package_paths = Set{String}(located.path for located in old_sources if !(located.path in map.scripts))
+    own_include = any(old_sources) do (; item)
+        item.kind == :function ? last(split(item.name, '.')) == "include" : "include" in binding_keys(item)
+    end
+    including = [
+        (; located, text = own_include ? located.item.text : without_includes(located, package_paths))
             for located in old_sources
             if located.item.kind != :function && occursin(r"\binclude\(", located.item.text)
-            for file in files
-            if names_file(located.item.text, file)
-            for name in keys(map.testsets)
     ]
+    included = Pair{String, String}[
+        name => string(located.path in package_paths ? "the package" : "a script that it runs", " includes changed file `", file, "` (", describe_item(located.path, located.item), ")")
+            for (; located, text) in including
+            for file in (located.path in package_paths ? files : loose)
+            if names_file(text, file)
+            for name in (located.path in package_paths ? keys(map.testsets) : running(map, located.path))
+    ]
+    append!(included, [name => "runs `$path`, whose load changed" for (; path) in filter(has_effects, source_deltas) if path in map.scripts for name in running(map, path)])
     file_reasons = Pair{String, String}[
         reason
             for located in old_sources
