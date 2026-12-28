@@ -813,6 +813,30 @@ end
     @test isempty(names_in(Fallout.select_edit(restored, "src/P.jl", source)))
 end
 
+@testset "a covered script's includes reach the testsets that run its functions" begin
+    root = mktempdir()
+    test_item_fixture(root)
+    # A runner can load a helper that no test names.
+    write_file(root, "scripts/helper.jl", "include(\"limits.jl\")\ninclude(\"reader.jl\")\nrun_case() = LIMIT\n")
+    write_file(root, "scripts/limits.jl", "const LIMIT = 1\n")
+    write_file(root, "scripts/reader.jl", "unread() = read(\"data/unread.csv\")\n")
+    git_run(root, "add", "-A")
+    git_run(root, "commit", "-q", "-m", "helper")
+    commit = strip(git_run(root, "rev-parse", "HEAD"))
+    with_helper = replace(
+        read(joinpath(root, "map.toml"), String), r"commit = \"\w+\"" => "commit = \"$commit\"",
+        "sources = [\"src\"]" => "sources = [\"src\"]\nscripts = [\"scripts/helper.jl\", \"scripts/reader.jl\"]",
+        "[definitions]\n" => "[definitions]\n\"scripts/helper.jl\" = [\"run_case()\"]\n\"scripts/reader.jl\" = [\"unread()\"]\n",
+        "functions = { \"src/P.jl\" = \"1\" }" => "functions = { \"src/P.jl\" = \"1\", \"scripts/helper.jl\" = \"1\" }",
+        "functions = { \"src/P.jl\" = \"2\" }" => "functions = { \"src/P.jl\" = \"2\", \"scripts/reader.jl\" = \"1\" }",
+    )
+    write_file(root, "map.toml", with_helper)
+    @test selected_names(root, "scripts/limits.jl", "LIMIT = 1", "LIMIT = 2") == ["f"]
+    # The testsets that run `unread` read the data. The include of its file does not.
+    @test selected_names(root, "data/unread.csv", "1", "2") == ["rows"]
+    @test selected_names(root, "scripts/reader.jl", "read(", "readlines(") == ["rows"]
+end
+
 @testset "a file with the name of one that the package includes is another file" begin
     root = mktempdir()
     test_item_fixture(root)
@@ -823,6 +847,14 @@ end
     commit = strip(git_run(root, "rev-parse", "HEAD"))
     write_file(root, "map.toml", replace(read(joinpath(root, "map.toml"), String), r"commit = \"\w+\"" => "commit = \"$commit\""))
     @test selected_names(root, "scripts/inner.jl", "inner() = 1", "inner() = 2") == ["package script", "script"]
+
+    # A package that defines its own `include` can load the file from anywhere.
+    with_own = replace(read(joinpath(root, "src/P.jl"), String), "f(x) = x + 1" => "include(path::String) = Base.include(P, joinpath(\"../scripts\", path))\nf(x) = x + 1")
+    write_file(root, "src/P.jl", with_own)
+    git_run(root, "commit", "-qam", "own include")
+    commit = strip(git_run(root, "rev-parse", "HEAD"))
+    write_file(root, "map.toml", replace(read(joinpath(root, "map.toml"), String), r"commit = \"\w+\"" => "commit = \"$commit\""))
+    @test length(selected_names(root, "scripts/inner.jl", "inner() = 1", "inner() = 2")) == 9
 
     # An include that no covered source answers can load any file of its name.
     located(text::AbstractString)::Fallout.Located = Fallout.Located("src/P.jl", only(Fallout.source_items(text, "src/P.jl")))
