@@ -1447,7 +1447,7 @@ end
 The change from one tree to another as a selection reads it. Each changed file has a class, and
 a delta unless the change runs the full suite. `files` are the changed files outside the
 sources, with the scripts that name them (`naming_files`), and `loose` those of them that code
-without a delta leads to: a changed file itself, or what names a changed `.jl` file. `full` lists the reasons to run the
+leads to which no delta explains: a changed file itself, or what names a changed `.jl` file. `full` lists the reasons to run the
 full suite.
 """
 struct ChangeSet
@@ -1479,6 +1479,10 @@ function load_reasons(deltas::AbstractVector{Delta})::Vector{String}
         ]
     )
 end
+
+"Whether `delta` touches a top-level statement that defines no name, such as `ENV[\"LIMIT\"] = 1`. No map tells who reads its effect."
+has_effects(delta::Delta)::Bool =
+    any(item -> item.kind in (:binding, :other) && !import_item(item) && isempty(item.keys), vcat(delta.old_hit, delta.new_hit))
 
 "The change set from revision `base` to `target` (the working tree when empty) under `map`. See `select_testsets` for `dependency_files`."
 function change_set(
@@ -1516,14 +1520,12 @@ function change_set(
             ],
         )
     end
-    files, loose = String[], String[]
+    files, origins = String[], Dict{String, Set{String}}()
     if isempty(full)
         # A comment counts too: a test can read the file's text. So a script that the map covers stays here.
         outside = [change.path for (change, class) in zip(changes, classes) if class != :source || change.path in map.scripts]
-        with_delta = Set(change.path for (change, class) in zip(changes, classes) if class in (:source, :test))
         origins = naming_files(new_snapshot, map.sources, outside)
         files = collect(keys(origins))
-        loose = [file for (file, changed) in origins if any(path -> path == file || endswith(path, ".jl"), setdiff(changed, with_delta))]
         installed = dependency_files ? String[] :
             [change.path for change in changes if dependency_file(change.path, map.sources, map.project) && only_packages(old_snapshot, new_snapshot, change)]
         run_by = setdiff(outside, installed)
@@ -1533,6 +1535,8 @@ function change_set(
         isempty(full) && class in (:source, :test) ? file_delta(old_snapshot, new_snapshot, change) : nothing
             for (change, class) in zip(changes, classes)
     ]
+    explained = Set(delta.path for delta in deltas if !isnothing(delta) && !has_effects(delta))
+    loose = [file for (file, changed) in origins if any(path -> path == file || endswith(path, ".jl"), setdiff(changed, explained))]
     return ChangeSet(changes, classes, deltas, old_snapshot, new_snapshot, new_tests, files, loose, full)
 end
 
@@ -1931,7 +1935,9 @@ function select_deltas(
     # The package's load runs the files its sources include. A script's includes run for the testsets that run its functions;
     # a delta selects by itself.
     package_paths = Set{String}(located.path for located in old_sources if !(located.path in map.scripts))
-    own_include = any(located -> located.item.kind == :function && last(split(located.item.name, '.')) == "include", old_sources)
+    own_include = any(old_sources) do (; item)
+        item.kind == :function ? last(split(item.name, '.')) == "include" : "include" in binding_keys(item)
+    end
     including = [
         (; located, text = own_include ? located.item.text : without_includes(located, package_paths))
             for located in old_sources
