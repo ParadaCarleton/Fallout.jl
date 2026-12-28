@@ -1679,6 +1679,17 @@ function names_file(text::AbstractString, path::AbstractString)::Bool
     end
 end
 
+"""
+The text of `located` without its `include("file.jl")` calls that load one of `paths`. Such a call
+names that file alone, and a file elsewhere with the same name is another one.
+"""
+function without_includes(located::Located, paths::AbstractSet{<:AbstractString})::String
+    return replace(located.item.text, r"(?<![\w.])include\(\s*\"([^\"$\\]+)\"\s*\)" => call -> begin
+        written = match(r"\"(.+)\"", call)[1]
+        normpath(joinpath(dirname(located.path), written)) in paths ? "" : call
+    end)
+end
+
 "Whether a folder of a written path is relative or computed."
 relative_part(part::AbstractString)::Bool = part in (".", "..") || startswith(part, '$')
 
@@ -1904,13 +1915,14 @@ function select_deltas(
             for key in binding_keys(binder.item)
     ]
     source_names = name_closure(union(source_seeds, named_in_binding), source_binders)
-    # The package's load runs the files its sources include.
+    # The package's load runs the files its sources include. A covered script runs in the testsets that name it (`file_reasons` and `files`).
+    package_paths = Set{String}(located.path for located in old_sources if !(located.path in map.scripts))
     included = Pair{String, String}[
         name => string("the package includes changed file `", file, "` (", describe_item(located.path, located.item), ")")
             for located in old_sources
-            if located.item.kind != :function && occursin(r"\binclude\(", located.item.text)
+            if located.item.kind != :function && located.path in package_paths && occursin(r"\binclude\(", located.item.text)
             for file in files
-            if names_file(located.item.text, file)
+            if names_file(without_includes(located, package_paths), file)
             for name in keys(map.testsets)
     ]
     file_reasons = Pair{String, String}[

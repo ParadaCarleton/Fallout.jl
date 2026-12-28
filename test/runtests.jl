@@ -813,6 +813,26 @@ end
     @test isempty(names_in(Fallout.select_edit(restored, "src/P.jl", source)))
 end
 
+@testset "a file with the name of one that the package includes is another file" begin
+    root = mktempdir()
+    test_item_fixture(root)
+    write_file(root, "src/P.jl", replace(read(joinpath(root, "src/P.jl"), String), "__init__() = nothing" => "__init__() = nothing\ninclude(\"inner.jl\")"))
+    write_file(root, "src/inner.jl", "own() = 1\n")
+    git_run(root, "add", "-A")
+    git_run(root, "commit", "-q", "-m", "own")
+    commit = strip(git_run(root, "rev-parse", "HEAD"))
+    write_file(root, "map.toml", replace(read(joinpath(root, "map.toml"), String), r"commit = \"\w+\"" => "commit = \"$commit\""))
+    @test selected_names(root, "scripts/inner.jl", "inner() = 1", "inner() = 2") == ["package script", "script"]
+
+    # An include that no covered source answers can load any file of its name.
+    located(text::AbstractString)::Fallout.Located = Fallout.Located("src/P.jl", only(Fallout.source_items(text, "src/P.jl")))
+    paths = Set(["src/P.jl", "src/inner.jl"])
+    @test isempty(Fallout.without_includes(located("include(\"inner.jl\")"), paths))
+    for text in ("include(\"absent.jl\")", "include(\"\$folder/inner.jl\")", "Base.include(P, \"inner.jl\")", "include(joinpath(folder, \"inner.jl\"))")
+        @test Fallout.without_includes(located(text), paths) == text
+    end
+end
+
 @testset "a changed file selects the tests whose code names it" begin
     root = mktempdir()
     test_item_fixture(root)
@@ -835,6 +855,12 @@ end
     commit = strip(git_run(root, "rev-parse", "HEAD"))
     map_text = read(joinpath(root, "map.toml"), String)
     write_file(root, "map.toml", replace(map_text, r"commit = \"\w+\"" => "commit = \"$commit\""))
+    @test length(selected_names(root, "scripts/loaded.jl", "loaded() = 1", "loaded() = 2")) == 9
+
+    # A map that covers the scripts still tells the package's includes from a script's.
+    covering_scripts = replace(read(joinpath(root, "map.toml"), String), "sources = [\"src\"]" => "sources = [\"src\"]\nscripts = [\"scripts/inner.jl\", \"scripts/loaded.jl\", \"scripts/outer.jl\"]")
+    write_file(root, "map.toml", covering_scripts)
+    @test selected_names(root, "scripts/inner.jl", "inner() = 1", "inner() = 2") == ["package script", "script"]
     @test length(selected_names(root, "scripts/loaded.jl", "loaded() = 1", "loaded() = 2")) == 9
 
     # A build or a refresh sees the same files.
