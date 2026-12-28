@@ -819,14 +819,15 @@ end
     # A runner can load a helper that no test names.
     write_file(root, "scripts/helper.jl", "include(\"limits.jl\")\ninclude(\"reader.jl\")\nrun_case() = LIMIT\n")
     write_file(root, "scripts/limits.jl", "const LIMIT = 1\n")
-    write_file(root, "scripts/reader.jl", "ENV[\"FALLOUT_LIMIT\"] = 1\nunread() = read(\"data/unread.csv\")\n")
+    write_file(root, "scripts/reader.jl", "ENV[\"FALLOUT_LIMIT\"] = 1\nunread() = read(\"data/unread.csv\")\nparsed() = read(\"data/sample.jl\")\n")
+    write_file(root, "data/sample.jl", "sample() = 1\n")
     git_run(root, "add", "-A")
     git_run(root, "commit", "-q", "-m", "helper")
     commit = strip(git_run(root, "rev-parse", "HEAD"))
     with_helper = replace(
         read(joinpath(root, "map.toml"), String), r"commit = \"\w+\"" => "commit = \"$commit\"",
         "sources = [\"src\"]" => "sources = [\"src\"]\nscripts = [\"scripts/helper.jl\", \"scripts/reader.jl\"]",
-        "[definitions]\n" => "[definitions]\n\"scripts/helper.jl\" = [\"run_case()\"]\n\"scripts/reader.jl\" = [\"unread()\"]\n",
+        "[definitions]\n" => "[definitions]\n\"scripts/helper.jl\" = [\"run_case()\"]\n\"scripts/reader.jl\" = [\"unread()\", \"parsed()\"]\n",
         "functions = { \"src/P.jl\" = \"1\" }" => "functions = { \"src/P.jl\" = \"1\", \"scripts/helper.jl\" = \"1\" }",
         "functions = { \"src/P.jl\" = \"2\" }" => "functions = { \"src/P.jl\" = \"2\", \"scripts/reader.jl\" = \"1\" }",
     )
@@ -835,6 +836,8 @@ end
     # The testsets that run `unread` read the data. The include of its file does not.
     @test selected_names(root, "data/unread.csv", "1", "2") == ["rows"]
     @test selected_names(root, "scripts/reader.jl", "read(", "readlines(") == ["rows"]
+    # A script that names a changed `.jl` file can include it, so its includers count. Its own load is as before.
+    @test selected_names(root, "data/sample.jl", "sample() = 1", "sample() = 2") == ["f"]
     # No map tells who reads the effect of a statement that defines nothing.
     @test selected_names(root, "scripts/reader.jl", "= 1", "= 2") == ["f", "rows"]
     @test selected_names(root, "scripts/helper.jl", "include(\"limits.jl\")", "include(\"inner.jl\")") == ["f"]

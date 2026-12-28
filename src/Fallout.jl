@@ -1950,7 +1950,7 @@ function select_deltas(
             if names_file(text, file)
             for name in (located.path in package_paths ? keys(map.testsets) : running(map, located.path))
     ]
-    append!(included, [name => "runs `$path`, whose load changed" for path in intersect(map.scripts, loose) for name in running(map, path)])
+    append!(included, [name => "runs `$path`, whose load changed" for (; path) in filter(has_effects, source_deltas) if path in map.scripts for name in running(map, path)])
     file_reasons = Pair{String, String}[
         reason
             for located in old_sources
