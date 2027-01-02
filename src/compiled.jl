@@ -20,11 +20,22 @@ const Place = @NamedTuple{file::String, line::Int}
 """A testset's compiled body, and the names of the shared setups that the testset uses."""
 const Start = @NamedTuple{instance::Core.MethodInstance, setups::Vector{Symbol}}
 
-"""The current place of `method`, from CodeTracking when `tracker` holds it."""
+"""
+    method_place(tracker, method)
+
+The current place of `method`. `tracker` is CodeTracking when it is loaded, and holds the places that Revise moved.
+Revise lists every method of a file before it moves one of them, so a method that it does not list stands where Julia
+loaded it. CodeTracking's `whereis` has Revise search the whole package for such a method, and warn about each closure.
+"""
 method_place(::Nothing, method::Method)::Place = (; file = String(method.file), line = Int(method.line))
 function method_place(tracker::Module, method::Method)::Place
-    file, line = Base.invokelatest(getglobal(tracker, :whereis), method)
-    return (; file = String(file), line = Int(line))
+    key = Base.invokelatest(getglobal(tracker, :MethodInfoKey), method)
+    listed = Base.invokelatest(get, getglobal(tracker, :method_info), key, missing)
+    if ismissing(listed)
+        return method_place(nothing, method)
+    end
+    place = first(last(listed))::LineNumberNode
+    return (; file = String(place.file), line = place.line)
 end
 
 """
@@ -305,7 +316,7 @@ function definition_number(code::Code, method::Method)::Int
                 return number
             end
         end
-        holder = findfirst(number -> code.items[number].item.first <= line <= code.items[number].item.last, code.files[path])
+        holder = findfirst(number -> Fallout.holds_line(code.items[number].item, line), code.files[path])
         return holder === nothing ? 0 : -code.files[path][holder]
     end
 end

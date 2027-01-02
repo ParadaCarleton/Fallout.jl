@@ -519,12 +519,46 @@ end
     @test Fallout.CompiledMap.in_code(code, Main)
     @test !Fallout.CompiledMap.in_code(code, Base)
 
-    # A line that Revise moved comes from CodeTracking.
+    # A line that Revise moved comes from CodeTracking. Any other method stands where Julia loaded it.
     tracker = Module(:Tracker)
-    Core.eval(tracker, :(whereis(method::Method) = ("moved.jl", 12)))
-    method = only(methods(Fallout.ranges_text))
-    @test Base.invokelatest(Fallout.CompiledMap.method_place, tracker, method) == (; file = "moved.jl", line = 12)
-    @test Fallout.CompiledMap.method_place(nothing, method).line == method.line
+    Core.eval(tracker, :(MethodInfoKey(method::Method) = method.sig))
+    moved, failed, unlisted = (only(methods(name)) for name in (Fallout.ranges_text, Fallout.slashed, Fallout.quoted))
+    Core.eval(tracker, :(method_info = $(Dict{Type, Any}(moved.sig => [(LineNumberNode(3, "old.jl"), :()), (LineNumberNode(12, "moved.jl"), :())], failed.sig => missing))))
+    method_place(tracker, method) = Base.invokelatest(Fallout.CompiledMap.method_place, tracker, method)
+    @test method_place(tracker, moved) == (; file = "moved.jl", line = 12)
+    for method in (failed, unlisted)
+        @test method_place(tracker, method) == method_place(nothing, method) == (; file = String(method.file), line = Int(method.line))
+    end
+end
+
+@testset "a documented function is found at each line that Julia can give it" begin
+    root = realpath(mktempdir())
+    text = """
+    \"\"\"Two
+    lines.\"\"\"
+    @noinline behind_macro(x) = x
+    \"\"\"One line.\"\"\"
+    plain(x) = x
+    # A comment.
+
+    \"\"\"Before a block.\"\"\"
+    @inline function block(x)
+        return x
+    end
+    bare(x) = x
+    """
+    write_file(root, "documented.jl", text)
+    items = Fallout.source_items(text, "documented.jl")
+    definitions = Fallout.StaticMap.function_definitions(items, "documented.jl", true)
+    code = Fallout.CompiledMap.Code(Fallout, Module[], [Fallout.Located("documented.jl", item) for item in items], Fallout.StaticMap.placements_of(root, definitions), Base.get_world_counter())
+    home = Module(:Documented)
+    Base.include(home, joinpath(root, "documented.jl"))
+    for name in (:behind_macro, :plain, :block, :bare)
+        method = only(methods(Base.invokelatest(getglobal, home, name)))
+        number = Fallout.CompiledMap.definition_number(code, method)
+        @test number > 0 && definitions[number].header == "$name(x)"
+    end
+    @test [count(item -> Fallout.holds_line(item, line), items) for line in 1:12] == [1, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1]
 end
 
 @testset "callable types are read from every form a signature takes" begin

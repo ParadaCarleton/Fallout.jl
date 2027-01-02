@@ -199,6 +199,7 @@ by a regex for the runner.
 | a testset | that testset |
 | a test helper, test constant or shared test setup | testsets that mention it, transitively |
 | any other file (a fixture, a data file, a script) | testsets whose code or helpers name the file, or that executed a function that names it; the full suite when the sources include the file. A script that names a changed file counts as changed too. |
+| a file beside the tests other than a `.jl` file | as above, and static-analysis testsets. Code names a data file also by a folder that it can read whole (`joinpath(@__DIR__, "fixtures")`). The full suite when no code names the file. |
 | any `.jl` file | static-analysis testsets: JET, Aqua, `readdir`/`walkdir`/`pkgdir` scans and `names(mod; all = true)` introspection, and testsets using their helpers. An `include(joinpath(pkgdir(P), "scripts", "a.jl"))` of one named file is no scan. A test name counts as such a helper only if every definition of it reads or analyzes code or uses such a helper, and it is not one of Base's names: a struct whose constructor method reports through a scanning helper does not make every testset that builds the struct a static-analysis testset. |
 
 - Blank lines, comments and docstrings are ignored. A change counts if the code tokens

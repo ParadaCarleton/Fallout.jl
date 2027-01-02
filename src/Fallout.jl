@@ -53,6 +53,15 @@ struct Item
     text::String
 end
 
+"""
+The first line that Julia can give a method of `item`: the docstring's, if it has one. Julia 1.14 gives that line to a
+documented function behind a macro, such as `@noinline f(x) = x`.
+"""
+start_line(item::Item)::Int = item.doc_first > 0 ? item.doc_first : item.first
+
+"Whether a method at `line` of the file is one of `item`."
+holds_line(item::Item, line::Integer)::Bool = start_line(item) <= line <= item.last
+
 "An item and the file it came from."
 struct Located
     path::String
@@ -355,20 +364,6 @@ function node_items(
     return [build_item(node, describe_core(node), doc, scope)]
 end
 
-"""
-    parse_source(text, label)
-
-The syntax tree of a file; a file that does not parse is an error naming `label` and
-carrying the parser's message.
-"""
-function parse_source(text::AbstractString, label::AbstractString)::JS.SyntaxNode
-    tree = parsed(text, label)
-    if tree isa JS.ParseError
-        error("cannot parse ", label, ":\n", sprint(showerror, tree))
-    end
-    return tree
-end
-
 "The syntax tree of a file, or the parser's error."
 function parsed(text::AbstractString, label::AbstractString)::Union{JS.SyntaxNode, JS.ParseError}
     stream = JS.ParseStream(text)
@@ -379,9 +374,42 @@ function parsed(text::AbstractString, label::AbstractString)::Union{JS.SyntaxNod
     return JS.build_tree(JS.SyntaxNode, stream; filename = label)
 end
 
-"The top-level items of a file (modules are entered; their own line is not an item)."
+"What a text holds: its top-level items, `nothing` if it does not parse, and whether it defines test items (`holds_test_items`)."
+const Contents = @NamedTuple{items::Union{Nothing, Vector{Item}}, tests::Bool}
+
+"The contents of each text that this process has read. A process that selects again reads mostly the same files."
+const KNOWN_CONTENTS = Dict{String, Contents}()
+const CONTENTS_LOCK = ReentrantLock()
+
+"The number of texts at which `KNOWN_CONTENTS` starts again, so that a long process does not collect every version of every file."
+const CONTENTS_LIMIT = 4096
+
+"The contents of `text`, read once in a process."
+function contents(text::AbstractString)::Contents
+    known = @lock CONTENTS_LOCK get(KNOWN_CONTENTS, text, nothing)
+    if known !== nothing
+        return known
+    end
+    tree = parsed(text, "")
+    found = (; items = tree isa JS.ParseError ? nothing : tree_items(tree), tests = holds_test_items(text))
+    return @lock CONTENTS_LOCK begin
+        length(KNOWN_CONTENTS) < CONTENTS_LIMIT || empty!(KNOWN_CONTENTS)
+        KNOWN_CONTENTS[String(text)] = found
+    end
+end
+
+"""
+    source_items(text, label)
+
+The top-level items of a file (modules are entered; their own line is not an item). A file that does not parse is an
+error that names `label` and carries the parser's message.
+"""
 function source_items(text::AbstractString, label::AbstractString)::Vector{Item}
-    return tree_items(parse_source(text, label))
+    (; items) = contents(text)
+    if items === nothing
+        error("cannot parse ", label, ":\n", sprint(showerror, parsed(text, label)::JS.ParseError))
+    end
+    return copy(items)
 end
 
 "The top-level items of a file's syntax tree."
@@ -395,17 +423,42 @@ function git(root::AbstractString, args::AbstractString...)::String
     return read(`git -C $root -c core.quotepath=off --no-pager $(collect(args))`, String)
 end
 
-"A tree to read files from: revision `revision` of the repository, or the working tree when empty."
+"""
+A tree to read files from: revision `revision` of the repository, or the working tree when empty.
+`texts` holds the `.jl` files of a revision by path, once a read asked for one.
+"""
 struct Snapshot
     root::String
     revision::String
+    texts::Dict{String, String}
 end
+Snapshot(root::AbstractString, revision::AbstractString)::Snapshot = Snapshot(String(root), String(revision), Dict{String, String}())
 
 function read_file(snapshot::Snapshot, path::AbstractString)::String
     if isempty(snapshot.revision)
         return read(joinpath(snapshot.root, path), String)
     end
-    return git(snapshot.root, "show", string(snapshot.revision, ":", path))
+    if endswith(path, ".jl") && isempty(snapshot.texts)
+        merge!(snapshot.texts, julia_texts(snapshot.root, snapshot.revision))
+    end
+    return get(snapshot.texts, path) do
+        git(snapshot.root, "show", string(snapshot.revision, ":", path))
+    end
+end
+
+"The text of each `.jl` file at `revision`, by path. One Git process reads them all."
+function julia_texts(root::AbstractString, revision::AbstractString)::Dict{String, String}
+    blobs = filter(endswith(".jl") ∘ first, tree_blobs(root, revision))
+    paths = collect(keys(blobs))
+    output = IOBuffer(read(pipeline(`git -C $root cat-file --batch`; stdin = IOBuffer(join((blobs[path] for path in paths), '\n') * "\n"))))
+    return Dict(
+        map(paths) do path
+            size = parse(Int, last(split(readline(output), ' ')))
+            content = String(read(output, size))
+            read(output, Char)
+            path => content
+        end
+    )
 end
 
 function label(snapshot::Snapshot, path::AbstractString)::String
@@ -643,7 +696,7 @@ function test_items(snapshot::Snapshot, layout::Layout)::Vector{Located}
     # Any other file of the directory (a script, a fixture that does not parse) is one its readers name.
     texts = [path => read_file(snapshot, path) for path in snapshot_source_files(snapshot, [layout.tests])]
     return Located[
-        Located(path, item) for (path, text) in texts if holds_test_items(text)
+        Located(path, item) for (path, text) in texts if contents(text).tests
             for item in source_items(text, label(snapshot, path))
     ]
 end
@@ -1439,7 +1492,7 @@ function select_testsets(
     if !isempty(set.full)
         return full_selection(set, set.full)
     end
-    context = selection_context(map, set.old_snapshot, set.new_snapshot, set.new_tests; any_jl = any(endswith(change.path, ".jl") for change in set.changes))
+    context = selection_context(map, set.old_snapshot, set.new_snapshot, set.new_tests; any_scanned = any(endswith(change.path, ".jl") || class == :fixture for (change, class) in zip(set.changes, set.classes)))
     return select_change_set(context, set)
 end
 
@@ -1529,6 +1582,8 @@ function change_set(
         installed = dependency_files ? String[] :
             [change.path for change in changes if dependency_file(change.path, map.sources, map.project) && only_packages(old_snapshot, new_snapshot, change)]
         run_by = setdiff(outside, installed)
+        beside = [change.path for (change, class) in zip(changes, classes) if class == :fixture && !dependency_file(change.path, map.sources, map.project)]
+        append!(full, string.(filter(path -> !any(file -> names_file(read_file(new_snapshot, file), path), files_holding(new_snapshot, written_names([path]))), beside), " changed: no code names this file beside the tests"))
         append!(full, string.(runner_files(new_snapshot, map.runner, map.sources, test_paths, run_by), " changed: the runner names it"))
     end
     deltas = Union{Nothing, Delta}[
@@ -1552,11 +1607,11 @@ function full_selection(set::ChangeSet, full::AbstractVector{<:AbstractString}):
 end
 
 """
-    selection_context(map, old_snapshot, new_snapshot, new_tests; any_jl)
+    selection_context(map, old_snapshot, new_snapshot, new_tests; any_scanned)
 
 The context of a selection from `old_snapshot` to `new_snapshot`, whose test items are
 `new_tests`: the source items of the old tree, and each suite's files in the new one.
-`any_jl` tells whether a `.jl` file changes: only then does static analysis matter.
+`any_scanned` tells whether a file changes that a scan can read, a `.jl` file or one beside the tests: only then does static analysis matter.
 `select_testsets` and `EditSelector` both build theirs here.
 """
 function selection_context(
@@ -1564,7 +1619,7 @@ function selection_context(
         old_snapshot::Snapshot,
         new_snapshot::Snapshot,
         new_tests::AbstractVector{Located};
-        any_jl::Bool,
+        any_scanned::Bool,
     )::SelectionContext
     old_sources = collect(
         Located, Iterators.flatten(
@@ -1580,7 +1635,7 @@ function selection_context(
         suites = suite_files(new_snapshot, map.layout.suites, map.layout.suite_pattern)
     end
     analyzing = String[]
-    if any_jl
+    if any_scanned
         analyzing = analysis_files(new_snapshot, map.sources)
     end
     return SelectionContext(map, old_sources, new_tests, suites, runnable, analyzing)
@@ -1595,8 +1650,8 @@ them. A test that names one is static analysis.
 function analysis_files(snapshot::Snapshot, sources::AbstractVector{<:AbstractString})::Vector{String}
     analyzing = String[]
     for path in files_holding(snapshot, vcat(collect(STATIC_MARKERS), "names("))
-        tree = parsed(read_file(snapshot, path), path)
-        if tree isa JS.SyntaxNode && any(static_item, tree_items(tree))
+        (; items) = contents(read_file(snapshot, path))
+        if items !== nothing && any(static_item, items)
             push!(analyzing, path)
         end
     end
@@ -1672,25 +1727,68 @@ function SelectionContext(
     )
 end
 
+"The regex text of the folders written before a name in a path."
+const WRITTEN_FOLDERS = "(?<![\\w.-])((?:\\\$?[\\w.-]+/)*)"
+
 """
     names_file(text, path)
 
 Whether `text` holds the name of the file `path`. The folders written before the name
 (`data/a.csv`) must be the file's own, back to one that is relative (`..`) or computed
-(`\$dir/a.csv`).
+(`\$dir/a.csv`). A file other than a `.jl` file also answers to its folders (`names_folder`):
+code can list a folder or compute a name in it.
 """
 function names_file(text::AbstractString, path::AbstractString)::Bool
     folders..., name = split(path, '/')
-    if !occursin(name, text)
+    if occursin(name, text)
+        written = Regex(WRITTEN_FOLDERS * quoted(name) * "(?![\\w-]|\\.\\w)")
+        if any(found -> own_folders(text, found, folders), eachmatch(written, text))
+            return true
+        end
+    end
+    return !endswith(path, ".jl") && any(place -> names_folder(text, folders[1:place], [folders[(place + 1):end]; name]), eachindex(folders))
+end
+
+"Whether the folders that `found` holds before a name in `text` can be the file's `folders`."
+function own_folders(text::AbstractString, found::RegexMatch, folders::AbstractVector{<:AbstractString})::Bool
+    # Only a path that starts elsewhere (an absolute or computed one) can hold more folders than the file's.
+    anchored = found.offset > 1 && text[prevind(text, found.offset)] == '/'
+    parts = split(found[1], '/'; keepempty = false)
+    return folders_agree(parts, folders) && (anchored || length(parts) <= length(folders) || any(relative_part, parts))
+end
+
+"The ends of a folder's name in a string: the string's own end, or a computed name after it."
+const FOLDER_ENDS = ("\"", "/\"", "/\$")
+
+"""
+    names_folder(text, folders, inside)
+
+Whether a string in `text` ends with the folder `folders` or goes on with a computed name.
+`inside` is the rest of a file's path. In a `joinpath`, the strings that follow must agree with it:
+`joinpath("data", "b.csv")` names no other file of `data`.
+"""
+function names_folder(text::AbstractString, folders::AbstractVector{<:AbstractString}, inside::AbstractVector{<:AbstractString})::Bool
+    outer..., name = folders
+    if !any(ending -> occursin(name * ending, text), FOLDER_ENDS)
         return false
     end
-    written = Regex("(?<![\\w.-])((?:\\\$?[\\w.-]+/)*)" * quoted(name) * "(?![\\w-]|\\.\\w)")
-    return any(eachmatch(written, text)) do found
-        # Only a path that starts elsewhere (an absolute or computed one) can hold more folders than the file's.
-        anchored = found.offset > 1 && text[prevind(text, found.offset)] == '/'
-        parts = split(found[1], '/'; keepempty = false)
-        return folders_agree(parts, folders) && (anchored || length(parts) <= length(folders) || any(relative_part, parts))
+    return any(eachmatch(Regex(WRITTEN_FOLDERS * quoted(name) * "(?:/?\"|/(?=\\\$))"), text)) do found
+        if !own_folders(text, found, outer)
+            return false
+        end
+        if !endswith(found.match, '"') || !occursin(r"\bjoinpath\((?:[^()]|(\((?:[^()]|(?1))*\)))*$", SubString(text, 1, prevind(text, found.offset)))
+            return true
+        end
+        following = match(r"^(?:\s*,\s*\"[^\"$\\]*\")*", SubString(text, found.offset + ncodeunits(found.match))).match
+        parts = collect(Iterators.flatten(split(literal[1], '/'; keepempty = false) for literal in eachmatch(r"\"([^\"]*)\"", following)))
+        return length(parts) <= length(inside) && all(splat(==), zip(parts, inside))
     end
+end
+
+"The texts that a file holds if it names one of `paths` by `names_file`."
+function written_names(paths::AbstractVector{<:AbstractString})::Vector{String}
+    folders = unique(folder for path in paths if !endswith(path, ".jl") for folder in split(dirname(path), '/'; keepempty = false))
+    return unique!([String.(basename.(paths)); [folder * ending for folder in folders for ending in FOLDER_ENDS]])
 end
 
 """
@@ -1743,7 +1841,7 @@ function naming_files(
     fresh = copy(known)
     while !isempty(fresh)
         found = Dict{String, Set{String}}()
-        for path in files_holding(snapshot, unique(basename.(keys(fresh))))
+        for path in files_holding(snapshot, written_names(collect(keys(fresh))))
             if path in ends || any(within(path, dir) for dir in sources)
                 continue
             end
@@ -1776,15 +1874,20 @@ end
 "The `.jl` files of `snapshot` that hold any of `texts`."
 function files_holding(snapshot::Snapshot, texts::AbstractVector{<:AbstractString})::Vector{String}
     patterns = collect(String, Iterators.flatten((("-e", text) for text in texts)))
-    place = isempty(snapshot.revision) ? ["--untracked"] : [snapshot.revision]
-    output = IOBuffer()
-    search = run(pipeline(ignorestatus(`git -C $(snapshot.root) -c core.quotepath=off --no-pager grep -l -F $patterns $place -- "*.jl"`); stdout = output))
-    # `git grep` exits with 1 when nothing matches.
-    if search.exitcode > 1
-        error("git grep failed in ", snapshot.root, " with exit code ", search.exitcode)
-    end
+    # `--untracked` passes over a tracked file that an exclude rule matches, so the tracked files get a search of their own.
+    places = isempty(snapshot.revision) ? [String[], ["--untracked"]] : [[snapshot.revision]]
     prefix = isempty(snapshot.revision) ? "" : string(snapshot.revision, ":")
-    return [String(chopprefix(line, prefix)) for line in eachsplit(String(take!(output)), '\n'; keepempty = false)]
+    found = String[]
+    for place in places
+        output = IOBuffer()
+        search = run(pipeline(ignorestatus(`git -C $(snapshot.root) -c core.quotepath=off --no-pager grep -l -F $patterns $place -- "*.jl"`); stdout = output))
+        # `git grep` exits with 1 when nothing matches.
+        if search.exitcode > 1
+            error("git grep failed in ", snapshot.root, " with exit code ", search.exitcode)
+        end
+        append!(found, (String(chopprefix(line, prefix)) for line in eachsplit(String(take!(output)), '\n'; keepempty = false)))
+    end
+    return unique!(found)
 end
 
 """
@@ -1811,16 +1914,16 @@ function select_change_set(
         return full_selection(set, loaded)
     end
     test_deltas = Delta[set.deltas[index] for index in kept if set.classes[index] == :test]
-    any_jl = any(endswith(set.changes[index].path, ".jl") for index in kept) || (edit !== nothing && edited)
-    return select_deltas(context, source_deltas, test_deltas, set.files, set.loose, any_jl)
+    any_scanned = any(endswith(set.changes[index].path, ".jl") || set.classes[index] == :fixture for index in kept) || (edit !== nothing && edited)
+    return select_deltas(context, source_deltas, test_deltas, set.files, set.loose, any_scanned)
 end
 
 """
-    select_deltas(context, source_deltas, test_deltas, files, loose, any_jl)
+    select_deltas(context, source_deltas, test_deltas, files, loose, any_scanned)
 
 The selection for a change that is not a full-suite one, by the rules of `select_testsets`.
 `files` are the other files it changes, and `loose` those that no delta explains (`ChangeSet`).
-`any_jl` tells whether it changes any `.jl` file.
+`any_scanned` tells whether it changes a file that a scan can read (`selection_context`).
 """
 function select_deltas(
         context::SelectionContext,
@@ -1828,7 +1931,7 @@ function select_deltas(
         test_deltas::AbstractVector{Delta},
         files::AbstractVector{<:AbstractString},
         loose::AbstractVector{<:AbstractString},
-        any_jl::Bool,
+        any_scanned::Bool,
     )::Selection
     map = context.map
     old_sources = context.old_sources
@@ -2081,9 +2184,9 @@ function select_deltas(
     static_reasons = [
         located.item.name => STATIC_ANALYSIS_REASON
             for located in new_testsets
-            if any_jl && static_user(located.item, static_names, context.analysis_files)
+            if any_scanned && static_user(located.item, static_names, context.analysis_files)
     ]
-    weak_reasons = [name => PARTIAL_COVERAGE_REASON * entry.status for (name, entry) in map.testsets if any_jl && entry.status != "ok"]
+    weak_reasons = [name => PARTIAL_COVERAGE_REASON * entry.status for (name, entry) in map.testsets if any_scanned && entry.status != "ok"]
 
     every = vcat(
         run_reasons,
@@ -2149,7 +2252,7 @@ function runner_arguments(layout::Layout, names::AbstractVector{<:AbstractString
 end
 
 const NEW_TESTSET_REASON = "new testset, not in the map"
-const STATIC_ANALYSIS_REASON = "static analysis: reads or analyzes code, a .jl file changed"
+const STATIC_ANALYSIS_REASON = "static analysis: reads or analyzes files, one of them changed"
 const PARTIAL_COVERAGE_REASON = "map status is "
 
 """
@@ -2216,7 +2319,7 @@ function EditSelector(
         error("the map's commit ", coverage.commit, " is not in the repository: refresh or rebuild the map")
     end
     set = change_set(root, coverage, coverage.commit, "")
-    context = selection_context(coverage, set.old_snapshot, set.new_snapshot, set.new_tests; any_jl = true)
+    context = selection_context(coverage, set.old_snapshot, set.new_snapshot, set.new_tests; any_scanned = true)
     present = Set(snapshot_source_files(set.old_snapshot, coverage.sources))
     texts = Dict{String, String}()
     items = Dict{String, Vector{Item}}()

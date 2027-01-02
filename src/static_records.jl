@@ -2,7 +2,7 @@ include("static_reach.jl")
 
 using SHA: SHA
 
-"""One function of a tracked file: where it sits and the hash of its parsed code."""
+"""One function of a tracked file: where it sits with its docstring, and the hash of its parsed code."""
 struct Definition
     file::String
     header::String

@@ -74,7 +74,7 @@ extra_testset_item(item::TIA.Item, macros::AbstractVector{<:AbstractString})::Bo
 
 """The functions among the `items` of the tracked file `path`, with their code hashes. `source` tells whether the map covers them."""
 function function_definitions(items::AbstractVector{TIA.Item}, path::AbstractString, source::Bool)::Vector{Definition}
-    return [Definition(String(path), item.header, item.first, item.last, source, ast_hash(item.text)) for item in items if item.kind == :function]
+    return [Definition(String(path), item.header, TIA.start_line(item), item.last, source, ast_hash(item.text)) for item in items if item.kind == :function]
 end
 
 """

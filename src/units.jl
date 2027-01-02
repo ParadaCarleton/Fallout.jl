@@ -262,7 +262,7 @@ function method_owners(root::AbstractString, items::AbstractVector{Digested})::D
             for (method, file) in located
             if !isempty(file)
             for entry in items
-            if entry.path == file && entry.item.first <= method.line <= entry.item.last
+            if entry.path == file && holds_line(entry.item, method.line)
     )
 end
 
@@ -437,7 +437,7 @@ function ran_record(cache::UnitCache, ran::AbstractVector{CoveredLine})::UnitRec
         entry
             for entry in cache.items
             if any(
-                path == entry.path && entry.item.first <= line <= entry.item.last
+                path == entry.path && holds_line(entry.item, line)
                 for (path, line) in lines
             )
     ]
