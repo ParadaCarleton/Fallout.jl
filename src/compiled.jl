@@ -71,7 +71,7 @@ end
 
 function Code(
         package::Module, setups::AbstractVector{Module}, items::AbstractVector{Fallout.Located},
-        placements::StaticMap.Placements, world::UInt; scripts::Dict{Module, Vector{String}} = Dict{Module, Vector{String}}(),
+        placements::StaticMap.Placements, world::UInt; scripts::AbstractDict{Module, Vector{String}} = Dict{Module, Vector{String}}(),
     )::Code
     files = Dict{String, Vector{Int}}()
     for (number, located) in enumerate(items)
@@ -141,7 +141,7 @@ count (`effects!`). A macro of the package counts too, since its code can call a
 """
 function load_calls(code::Code)::Base.IdSet{Any}
     found = Base.IdSet{Any}()
-    statements = load_statements(located.item for located in code.items)
+    statements = load_statements(Fallout.Item[located.item for located in code.items])
     for home in code.homes
         statement_calls!(found, code, home, statements)
         if isdefined(home, :__init__)
@@ -155,7 +155,7 @@ end
 const Statement = @NamedTuple{item::Fallout.Item, parsed::Expr}
 
 """The statements among `items` that run as their module loads."""
-load_statements(items)::Vector{Statement} =
+load_statements(items::AbstractVector{Fallout.Item})::Vector{Statement} =
     [(; item, parsed = Meta.parseall(item.text)) for item in items if item.kind in (:binding, :other) && !declaration(item)]
 
 """Add the callable types that those of `statements` that can stand in module `home` call, for their effects alone if they assign a name."""
@@ -236,7 +236,7 @@ include name or invoke as they load. They run before each testset that names the
 function setup_calls(code::Code, setup::Module)::Base.IdSet{Any}
     found, name, homes = Base.IdSet{Any}(), nameof(setup), inner_modules([setup])
     scripts = unique(path for home in homes for path in get(Vector{String}, code.scripts, home))
-    statements = load_statements(code.items[number].item for path in scripts for number in code.files[path])
+    statements = load_statements(Fallout.Item[code.items[number].item for path in scripts for number in code.files[path]])
     for home in homes
         statement_calls!(found, code, home, statements)
         load_mentions!(found, code, Assignment[(; owner = home, name)])

@@ -698,6 +698,11 @@ module EqualConstants
     end
 end
 
+@testset "a setup without a script runs no script's calls" begin
+    code = Fallout.CompiledMap.Code(Fallout, Module[], Fallout.Located[], Fallout.StaticMap.placements_of(pwd(), Fallout.StaticMap.Definition[]), Base.get_world_counter())
+    @test isempty(Fallout.CompiledMap.setup_calls(code, Module(:Bare)))
+end
+
 @testset "only the question whether a file is the program marks a script's main call" begin
     asks(text::AbstractString)::Bool = Fallout.CompiledMap.asks_program(Meta.parse(text))
     @test all(asks, ("abspath(PROGRAM_FILE) == @__FILE__", "@__FILE__() == PROGRAM_FILE", "abspath(PROGRAM_FILE) == (@__FILE__)"))
