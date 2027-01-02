@@ -994,6 +994,71 @@ end
     @test !names_file("read(\"aa.csv\")", "data/a.csv")
 end
 
+@testset "code names a data file by a folder that it can read whole" begin
+    named(text) = Fallout.names_file(text, "test/fixtures/fields/one/part.arrow")
+    @test named("readdir(joinpath(@__DIR__, \"fixtures\", \"fields\"))")
+    @test named("const ROOT = \"fixtures/fields/\"")
+    @test named("read(\"fixtures/fields/\$hash/part-\$number.arrow\")")
+    @test named("joinpath(dirname(dirname(home(1))), \"fixtures\", name)")
+    @test named("for folder in (\"fixtures\", \"scripts\") end")
+    @test named("joinpath(ROOT, \"fields/one\")")
+    @test !named("include(joinpath(@__DIR__, \"fixtures\", \"game.jl\"))")
+    @test !named("joinpath(dirname(dirname(home(1))), \"fixtures\", \"game.jl\")")
+    @test !named("read(\"fixtures/game.arrow\")")
+    @test !named("read(\"other/fields\")")
+    @test !named("fields = 1")
+    # Only a scan reads a `.jl` file by its folder, and static analysis covers scans.
+    @test !Fallout.names_file("joinpath(@__DIR__, \"fixtures\")", "test/fixtures/game.jl")
+end
+
+@testset "a changed file beside the tests selects its readers" begin
+    root = mktempdir()
+    test_item_fixture(root)
+    write_file(root, "test/fixtures/fields/one.arrow", "1\n")
+    write_file(root, "test/unnamed.csv", "1\n")
+    write_file(
+        root, "test/data_tests.jl", """
+        @testsetup module Fields
+        const FIELDS = joinpath(@__DIR__, "fixtures", "fields")
+        load() = read(joinpath(FIELDS, string("one", ".arrow")))
+        end
+        @testitem "fields" setup = [Fields] begin
+            Fields.load()
+        end
+        @testitem "scan" begin
+            readdir(@__DIR__)
+        end
+        """
+    )
+    git_run(root, "add", "-A")
+    git_run(root, "commit", "-q", "-m", "fields")
+    commit = strip(git_run(root, "rev-parse", "HEAD"))
+    entries = join("[testsets.\"$name\"]\nstatus = \"ok\"\nms = 1\nfunctions = { \"src/P.jl\" = \"\" }\n" for name in ("fields", "scan"))
+    write_file(root, "map.toml", replace(read(joinpath(root, "map.toml"), String), r"commit = \"\w+\"" => "commit = \"$commit\"") * entries)
+    @test issubset(["fields", "scan"], selected_names(root, "test/fixtures/fields/one.arrow", "1", "2"))
+    @test isdisjoint(["f", "rows", "labels"], selected_names(root, "test/fixtures/fields/one.arrow", "1", "2"))
+    # Nobody can tell who reads a file that no code names.
+    unnamed = selected_after(root, "test/unnamed.csv", "1", "2")
+    @test issubset(["f", "rows", "labels", "fields", "scan"], names_in(unnamed))
+    @test unnamed.full == ["test/unnamed.csv changed: no code names this file beside the tests"]
+end
+
+@testset "a revision's files come from one read, and each text is parsed once" begin
+    root = mktempdir()
+    test_item_fixture(root)
+    write_file(root, "src/empty.jl", "")
+    git_run(root, "add", "-A")
+    git_run(root, "commit", "-q", "-m", "empty")
+    snapshot = Fallout.Snapshot(root, "HEAD")
+    for path in ("src/P.jl", "src/empty.jl", "test/syntax.jl", "data/rows.csv")
+        @test Fallout.read_file(snapshot, path) == read(joinpath(root, path), String)
+    end
+    @test_throws ProcessFailedException Fallout.read_file(snapshot, "src/absent.jl")
+    items = Fallout.source_items("parsed_once() = 1\n", "a.jl")
+    empty!(items)
+    @test only(Fallout.source_items("parsed_once() = 1\n", "b.jl")).name == "parsed_once"
+end
+
 "A runner that matches a regex against the bare names of the test items, as ReTestItems does."
 const ITEM_RUNNER = """
 using Test, P
