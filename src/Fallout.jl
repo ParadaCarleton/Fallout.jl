@@ -364,20 +364,6 @@ function node_items(
     return [build_item(node, describe_core(node), doc, scope)]
 end
 
-"""
-    parse_source(text, label)
-
-The syntax tree of a file; a file that does not parse is an error naming `label` and
-carrying the parser's message.
-"""
-function parse_source(text::AbstractString, label::AbstractString)::JS.SyntaxNode
-    tree = parsed(text, label)
-    if tree isa JS.ParseError
-        error("cannot parse ", label, ":\n", sprint(showerror, tree))
-    end
-    return tree
-end
-
 "The syntax tree of a file, or the parser's error."
 function parsed(text::AbstractString, label::AbstractString)::Union{JS.SyntaxNode, JS.ParseError}
     stream = JS.ParseStream(text)
@@ -412,10 +398,18 @@ function contents(text::AbstractString)::Contents
     end
 end
 
-"The top-level items of a file (modules are entered; their own line is not an item)."
+"""
+    source_items(text, label)
+
+The top-level items of a file (modules are entered; their own line is not an item). A file that does not parse is an
+error that names `label` and carries the parser's message.
+"""
 function source_items(text::AbstractString, label::AbstractString)::Vector{Item}
     (; items) = contents(text)
-    return items === nothing ? tree_items(parse_source(text, label)) : copy(items)
+    if items === nothing
+        error("cannot parse ", label, ":\n", sprint(showerror, parsed(text, label)::JS.ParseError))
+    end
+    return copy(items)
 end
 
 "The top-level items of a file's syntax tree."
