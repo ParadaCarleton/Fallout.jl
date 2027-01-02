@@ -519,12 +519,16 @@ end
     @test Fallout.CompiledMap.in_code(code, Main)
     @test !Fallout.CompiledMap.in_code(code, Base)
 
-    # A line that Revise moved comes from CodeTracking.
+    # A line that Revise moved comes from CodeTracking. Any other method stands where Julia loaded it.
     tracker = Module(:Tracker)
-    Core.eval(tracker, :(whereis(method::Method) = ("moved.jl", 12)))
-    method = only(methods(Fallout.ranges_text))
-    @test Base.invokelatest(Fallout.CompiledMap.method_place, tracker, method) == (; file = "moved.jl", line = 12)
-    @test Fallout.CompiledMap.method_place(nothing, method).line == method.line
+    Core.eval(tracker, :(MethodInfoKey(method::Method) = method.sig))
+    moved, failed, unlisted = (only(methods(name)) for name in (Fallout.ranges_text, Fallout.slashed, Fallout.quoted))
+    Core.eval(tracker, :(method_info = $(Dict{Type, Any}(moved.sig => [(LineNumberNode(3, "old.jl"), :()), (LineNumberNode(12, "moved.jl"), :())], failed.sig => missing))))
+    method_place(tracker, method) = Base.invokelatest(Fallout.CompiledMap.method_place, tracker, method)
+    @test method_place(tracker, moved) == (; file = "moved.jl", line = 12)
+    for method in (failed, unlisted)
+        @test method_place(tracker, method) == method_place(nothing, method) == (; file = String(method.file), line = Int(method.line))
+    end
 end
 
 @testset "callable types are read from every form a signature takes" begin
