@@ -531,6 +531,36 @@ end
     end
 end
 
+@testset "a documented function is found at each line that Julia can give it" begin
+    root = realpath(mktempdir())
+    text = """
+    \"\"\"Two
+    lines.\"\"\"
+    @noinline behind_macro(x) = x
+    \"\"\"One line.\"\"\"
+    plain(x) = x
+    # A comment.
+
+    \"\"\"Before a block.\"\"\"
+    @inline function block(x)
+        return x
+    end
+    bare(x) = x
+    """
+    write_file(root, "documented.jl", text)
+    items = Fallout.source_items(text, "documented.jl")
+    definitions = Fallout.StaticMap.function_definitions(items, "documented.jl", true)
+    code = Fallout.CompiledMap.Code(Fallout, Module[], [Fallout.Located("documented.jl", item) for item in items], Fallout.StaticMap.placements_of(root, definitions), Base.get_world_counter())
+    home = Module(:Documented)
+    Base.include(home, joinpath(root, "documented.jl"))
+    for name in (:behind_macro, :plain, :block, :bare)
+        method = only(methods(Base.invokelatest(getglobal, home, name)))
+        number = Fallout.CompiledMap.definition_number(code, method)
+        @test number > 0 && definitions[number].header == "$name(x)"
+    end
+    @test [count(item -> Fallout.holds_line(item, line), items) for line in 1:12] == [1, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1]
+end
+
 @testset "callable types are read from every form a signature takes" begin
     CompiledMap = Fallout.CompiledMap
     @test CompiledMap.constructor_type(Integer) == Type{Integer}

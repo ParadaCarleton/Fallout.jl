@@ -53,6 +53,15 @@ struct Item
     text::String
 end
 
+"""
+The first line that Julia can give a method of `item`: the docstring's, if it has one. Julia 1.14 gives that line to a
+documented function behind a macro, such as `@noinline f(x) = x`.
+"""
+start_line(item::Item)::Int = item.doc_first > 0 ? item.doc_first : item.first
+
+"Whether a method at `line` of the file is one of `item`."
+holds_line(item::Item, line::Integer)::Bool = start_line(item) <= line <= item.last
+
 "An item and the file it came from."
 struct Located
     path::String

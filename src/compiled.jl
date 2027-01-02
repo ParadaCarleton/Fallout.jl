@@ -316,7 +316,7 @@ function definition_number(code::Code, method::Method)::Int
                 return number
             end
         end
-        holder = findfirst(number -> code.items[number].item.first <= line <= code.items[number].item.last, code.files[path])
+        holder = findfirst(number -> Fallout.holds_line(code.items[number].item, line), code.files[path])
         return holder === nothing ? 0 : -code.files[path][holder]
     end
 end
