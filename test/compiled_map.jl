@@ -180,6 +180,7 @@ end
 const COMPILED_ITEMS = """
 @testsetup module Shared
 include(joinpath(@__DIR__, "bounds.jl"))
+include(joinpath(@__DIR__, "steps.jl"))
 using CompiledFixture
 through_setup() = CompiledFixture.plain(3)
 hidden_in_setup() = CompiledFixture.only_through_setup()
@@ -220,6 +221,9 @@ end
 end
 @testitem "setup bound" setup = [Shared] begin
     Shared.BOUND
+end
+@testitem "setup step" setup = [Shared] begin
+    Shared.FIRST
 end
 @testitem "loaded" begin
     CompiledFixture.from_rules()
@@ -307,6 +311,20 @@ read(joinpath(@__DIR__, "rows.csv"), String)
 read_mode() = read(joinpath(@__DIR__, "..", "data", "mode.txt"), String)
 """
 
+"""A script that the shared setup includes."""
+const STEPS = """
+first_step() = 1
+const FIRST = first_step()
+const SEEDS = Int[]
+seed_script!() = push!(SEEDS, 1)
+seed_script!()
+run_steps() = 2
+abspath(PROGRAM_FILE) == @__FILE__() && run_steps()
+if abspath(PROGRAM_FILE) == @__FILE__
+    run_steps()
+end
+"""
+
 "Every test item of a file as a function in a module of its own, with the file's shared setups in `Main`."
 function item_bodies(path::AbstractString)::Dict{String, Function}
     bodies = Dict{String, Function}()
@@ -340,6 +358,7 @@ end
     write_file(root, "data/tolerance.txt", "1e-6")
     write_file(root, "test/limits.jl", "const LIMIT = 10\n")
     write_file(root, "test/bounds.jl", "const BOUND = 10\n")
+    write_file(root, "test/steps.jl", STEPS)
     write_file(root, "test/rows.csv", "1,2")
     write_file(root, "data/mode.txt", "fast")
     write_file(root, ".gitignore", "maps/\n")
@@ -389,6 +408,9 @@ end
     @test issubset(["run_all(xs,f::F)where{F}", "callback(x)"], reach("closure"))
     @test issubset(["plain(x)", "eager()", "seed_fixture!()", "nested_seed!()", "nested_ready()"], reach("setup"))
     @test isdisjoint(["seed_fixture!()", "nested_seed!()", "nested_ready()"], reach("plain"))
+    # A setup runs the calls of its scripts as it loads, but not the one that runs a script as a program.
+    steps(name::AbstractString)::Set{String} = get(map.testsets[name].functions, "test/steps.jl", Set{String}())
+    @test (steps("setup"), steps("setup step"), steps("plain")) == (Set(["seed_script!()"]), Set(["first_step()", "seed_script!()"]), Set{String}())
     @test issubset(["from_rules()", "make_rule()"], reach("loaded"))
     @test issubset(["from_table(x)", "stored(x)"], reach("table"))
     @test "only_through_setup()" in reach("setup by name") && !("only_through_setup()" in reach("setup"))
@@ -455,7 +477,7 @@ end
     write_file(root, "src/CompiledFixture.jl", replace(source, "overloaded(x::String) = 2" => "overloaded(x::String) = 5"))
     @test names_in(select_testsets(root, map, map.commit, "")) == ["both", "failed", "repeated"]
     write_file(root, "src/CompiledFixture.jl", source)
-    @test map.sources == ["src"] && map.scripts == ["test/helpers.jl"]
+    @test map.sources == ["src"] && map.scripts == ["test/helpers.jl", "test/steps.jl"]
     write_file(root, "test/helpers.jl", replace(HELPERS, "only_in_helper()" => "only_in_helper() + 1"))
     @test names_in(select_testsets(root, map, map.commit, "")) == ["failed", "helper file", "reads rows", "repeated"]
     selector = Fallout.EditSelector(root; map = "maps/map.toml", build = false)
@@ -466,6 +488,11 @@ end
     @test_throws "only a process that has run the suite" Fallout.refresh_map(root, map.commit; map = "maps/map.toml")
     write_file(root, "data/mode.txt", "fast")
     write_file(root, "test/helpers.jl", HELPERS)
+    for (before, after, chosen) in (("first_step() = 1", "first_step() = 3", ["failed", "repeated", "setup step"]), ("run_steps() = 2", "run_steps() = 3", ["failed", "repeated"]), ("push!(SEEDS, 1)", "push!(SEEDS, 2)", ["failed", "repeated", "setup", "setup bound", "setup by name", "setup step"]))
+        write_file(root, "test/steps.jl", replace(STEPS, before => after))
+        @test names_in(select_testsets(root, map, map.commit, "")) == chosen
+    end
+    write_file(root, "test/steps.jl", STEPS)
     # No method leads to a file of constants: the setup or the runner that includes it names it.
     write_file(root, "test/bounds.jl", "const BOUND = 11\n")
     @test issubset(["setup", "setup bound", "setup by name"], names_in(select_testsets(root, map, map.commit, "")))
@@ -488,7 +515,7 @@ end
         @test names_in(select_testsets(root, map, map.commit, "")) == ["failed", "repeated"]
     end
     write_file(root, "src/CompiledFixture.jl", replace(source, "nested_seed!() = (DEFAULTS[] += 1)" => "nested_seed!() = (DEFAULTS[] += 2)"))
-    @test names_in(select_testsets(root, map, map.commit, "")) == ["failed", "repeated", "setup", "setup bound", "setup by name"]
+    @test names_in(select_testsets(root, map, map.commit, "")) == ["failed", "repeated", "setup", "setup bound", "setup by name", "setup step"]
     write_file(root, "src/CompiledFixture.jl", replace(source, "left.rank < right.rank" => "left.rank <= right.rank"))
     order_edit = names_in(select_testsets(root, map, map.commit, ""))
     @test "sorted" in order_edit && !("plain" in order_edit)
@@ -669,6 +696,17 @@ module EqualConstants
     module OneSource
         using ..First, ..Passing
     end
+end
+
+@testset "a setup without a script runs no script's calls" begin
+    code = Fallout.CompiledMap.Code(Fallout, Module[], Fallout.Located[], Fallout.StaticMap.placements_of(pwd(), Fallout.StaticMap.Definition[]), Base.get_world_counter())
+    @test isempty(Fallout.CompiledMap.setup_calls(code, Module(:Bare)))
+end
+
+@testset "only the question whether a file is the program marks a script's main call" begin
+    asks(text::AbstractString)::Bool = Fallout.CompiledMap.asks_program(Meta.parse(text))
+    @test all(asks, ("abspath(PROGRAM_FILE) == @__FILE__", "@__FILE__() == PROGRAM_FILE", "abspath(PROGRAM_FILE) == (@__FILE__)"))
+    @test !any(asks, ("true", "READY", "abspath(PROGRAM_FILE) != @__FILE__", "PROGRAM_FILE == \"a.jl\"", "file == @__FILE__", "isempty(ARGS)"))
 end
 
 @testset "a constant that several modules export has an assignment in each" begin

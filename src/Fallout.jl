@@ -1500,8 +1500,9 @@ end
 The change from one tree to another as a selection reads it. Each changed file has a class, and
 a delta unless the change runs the full suite. `files` are the changed files outside the
 sources, with the scripts that name them (`naming_files`), and `loose` those of them that code
-leads to which no delta explains: a changed file itself, or what names a changed `.jl` file. `full` lists the reasons to run the
-full suite.
+leads to which no delta explains: a changed file itself, or what names a changed `.jl` file. `reloaded` are those of `files` whose
+load the change can alter: all but the scripts of the map where only bodies of functions change (`only_bodies`), and what names
+those alone. `full` lists the reasons to run the full suite.
 """
 struct ChangeSet
     changes::Vector{FileChange}
@@ -1512,6 +1513,7 @@ struct ChangeSet
     new_tests::Vector{Located}
     files::Vector{String}
     loose::Vector{String}
+    reloaded::Vector{String}
     full::Vector{String}
 end
 
@@ -1536,6 +1538,9 @@ end
 "Whether `delta` touches a top-level statement that defines no name, such as `ENV[\"LIMIT\"] = 1` or an `include`. No map tells who reads its effect."
 has_effects(delta::Delta)::Bool =
     any(item -> item.kind == :include || item.kind in (:binding, :other) && !import_item(item) && isempty(item.keys), vcat(delta.old_hit, delta.new_hit))
+
+"Whether `delta` changes the bodies of functions alone. The file then loads as before, except for the functions that it calls as it loads."
+only_bodies(delta::Delta)::Bool = isempty(widened_names(delta)) && all(item -> item.kind == :function, vcat(delta.old_hit, delta.new_hit))
 
 "The change set from revision `base` to `target` (the working tree when empty) under `map`. See `select_testsets` for `dependency_files`."
 function change_set(
@@ -1592,7 +1597,9 @@ function change_set(
     ]
     explained = Set(delta.path for delta in deltas if !isnothing(delta) && !has_effects(delta))
     loose = [file for (file, changed) in origins if any(path -> path == file || endswith(path, ".jl"), setdiff(changed, explained))]
-    return ChangeSet(changes, classes, deltas, old_snapshot, new_snapshot, new_tests, files, loose, full)
+    followed = Set(delta.path for delta in deltas if !isnothing(delta) && delta.path in map.scripts && only_bodies(delta))
+    reloaded = [file for (file, changed) in origins if !issubset(changed, followed)]
+    return ChangeSet(changes, classes, deltas, old_snapshot, new_snapshot, new_tests, files, loose, reloaded, full)
 end
 
 "The selection of a change set that runs the full suite: every runnable testset, for each of the reasons `full`."
@@ -1804,6 +1811,12 @@ function without_includes(located::Located, paths::AbstractSet{<:AbstractString}
     )
 end
 
+"Whether `item` is an `include` and nothing else, also as a statement of a test setup (`also_defining`)."
+function include_statement(item::Item)::Bool
+    (; items) = contents(item.text)
+    return items !== nothing && length(items) == 1 && only(items).kind == :include
+end
+
 "Whether a folder of a written path is relative or computed."
 relative_part(part::AbstractString)::Bool = part in (".", "..") || startswith(part, '$')
 
@@ -1915,14 +1928,14 @@ function select_change_set(
     end
     test_deltas = Delta[set.deltas[index] for index in kept if set.classes[index] == :test]
     any_scanned = any(endswith(set.changes[index].path, ".jl") || set.classes[index] == :fixture for index in kept) || (edit !== nothing && edited)
-    return select_deltas(context, source_deltas, test_deltas, set.files, set.loose, any_scanned)
+    return select_deltas(context, source_deltas, test_deltas, set.files, set.loose, set.reloaded, any_scanned)
 end
 
 """
-    select_deltas(context, source_deltas, test_deltas, files, loose, any_scanned)
+    select_deltas(context, source_deltas, test_deltas, files, loose, reloaded, any_scanned)
 
 The selection for a change that is not a full-suite one, by the rules of `select_testsets`.
-`files` are the other files it changes, and `loose` those that no delta explains (`ChangeSet`).
+`files` are the other files it changes, `loose` those that no delta explains, and `reloaded` those that load in another way (`ChangeSet`).
 `any_scanned` tells whether it changes a file that a scan can read (`selection_context`).
 """
 function select_deltas(
@@ -1931,6 +1944,7 @@ function select_deltas(
         test_deltas::AbstractVector{Delta},
         files::AbstractVector{<:AbstractString},
         loose::AbstractVector{<:AbstractString},
+        reloaded::AbstractVector{<:AbstractString},
         any_scanned::Bool,
     )::Selection
     map = context.map
@@ -2129,7 +2143,7 @@ function select_deltas(
                 (
                     binding_keys(binder.item)
                         for binder in test_binders
-                        if any(names_file(binder.item.text, file) for file in files)
+                        if any(file -> names_file(binder.item.text, file) && (file in reloaded || !include_statement(binder.item)), files)
                 )
             )
         )
