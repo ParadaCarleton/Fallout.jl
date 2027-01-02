@@ -169,7 +169,7 @@ its time. `setups` are the modules of the shared test setups, and `world` is
 - Code at the top level of a file runs as its module loads. A source that names a constant
   reaches the functions named where the constant is assigned or filled
   (`HANDLERS[:default] = handler`). A testset that names a shared setup reaches those named in
-  the setup's own code.
+  the setup's own code, and those that the scripts which it includes call as they load.
 - Every testset reaches what the package and its extensions run as they load: the `__init__`
   functions, and the functions that a top-level statement calls (`register_defaults!()`), also
   inside a macro such as `@static`. Precompile workloads do not count. An assignment counts here
@@ -198,7 +198,7 @@ by a regex for the runner.
 | a `using` or `import` | as above, for each name it no longer imports. A name it starts importing selects nothing by itself: code that starts using it is a change of its own. |
 | a testset | that testset |
 | a test helper, test constant or shared test setup | testsets that mention it, transitively |
-| any other file (a fixture, a data file, a script) | testsets whose code or helpers name the file, or that executed a function that names it; the full suite when the sources include the file. A script that names a changed file counts as changed too. |
+| any other file (a fixture, a data file, a script) | testsets whose code or helpers name the file, or that executed a function that names it; the full suite when the sources include the file. A script that names a changed file counts as changed too. A compiled map follows the functions of the scripts that a shared setup includes: if only bodies of functions change in them, the setup's other users stay out. |
 | a file beside the tests other than a `.jl` file | as above, and static-analysis testsets. Code names a data file also by a folder that it can read whole (`joinpath(@__DIR__, "fixtures")`). The full suite when no code names the file. |
 | any `.jl` file | static-analysis testsets: JET, Aqua, `readdir`/`walkdir`/`pkgdir` scans and `names(mod; all = true)` introspection, and testsets using their helpers. An `include(joinpath(pkgdir(P), "scripts", "a.jl"))` of one named file is no scan. A test name counts as such a helper only if every definition of it reads or analyzes code or uses such a helper, and it is not one of Base's names: a struct whose constructor method reports through a scanning helper does not make every testset that builds the struct a static-analysis testset. |
 

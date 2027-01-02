@@ -51,6 +51,7 @@ it (`load_items`). They run as their module loads, which leaves no edge.
 ran, so its edges count.
 
 `items` are the parsed items of the tracked files, and `files` the numbers of each file's items.
+`scripts` holds the scripts that gave a module its methods.
 `found` keeps where each method is written (`definition_number`).
 """
 struct Code
@@ -61,6 +62,7 @@ struct Code
     loaded::Dict{Symbol, Vector{Fallout.Item}}
     items::Vector{Fallout.Located}
     files::Dict{String, Vector{Int}}
+    scripts::Dict{Module, Vector{String}}
     placements::StaticMap.Placements
     tracker::Union{Nothing, Module}
     found::IdDict{Method, Int}
@@ -69,14 +71,14 @@ end
 
 function Code(
         package::Module, setups::AbstractVector{Module}, items::AbstractVector{Fallout.Located},
-        placements::StaticMap.Placements, world::UInt,
+        placements::StaticMap.Placements, world::UInt; scripts::Dict{Module, Vector{String}} = Dict{Module, Vector{String}}(),
     )::Code
     files = Dict{String, Vector{Int}}()
     for (number, located) in enumerate(items)
         push!(get!(Vector{Int}, files, located.path), number)
     end
     modules = package_modules(package)
-    return Code(package, modules, inner_modules(modules), setups, load_items(items), items, files, placements, get(Base.loaded_modules, CODE_TRACKING, nothing), IdDict{Method, Int}(), world)
+    return Code(package, modules, inner_modules(modules), setups, load_items(items), items, files, scripts, placements, get(Base.loaded_modules, CODE_TRACKING, nothing), IdDict{Method, Int}(), world)
 end
 
 """
@@ -139,25 +141,35 @@ count (`effects!`). A macro of the package counts too, since its code can call a
 """
 function load_calls(code::Code)::Base.IdSet{Any}
     found = Base.IdSet{Any}()
-    statements = [
-        (; located.item, parsed = Meta.parseall(located.item.text))
-            for located in code.items if located.item.kind in (:binding, :other) && !declaration(located.item)
-    ]
+    statements = load_statements(located.item for located in code.items)
     for home in code.homes
-        path = String.(collect(fullname(home)))
-        for statement in Iterators.filter(statement -> stands_in(statement.item, path), statements)
-            if statement.item.kind == :binding
-                effects!(found, code, home, statement.parsed)
-            else
-                called!(found, code, home, statement.parsed, false)
-            end
-            own_macros!(found, code, home, statement.parsed)
-        end
+        statement_calls!(found, code, home, statements)
         if isdefined(home, :__init__)
             mention_callable!(found, getglobal(home, :__init__))
         end
     end
     return found
+end
+
+"""A statement that runs as its module loads, and its syntax."""
+const Statement = @NamedTuple{item::Fallout.Item, parsed::Expr}
+
+"""The statements among `items` that run as their module loads."""
+load_statements(items)::Vector{Statement} =
+    [(; item, parsed = Meta.parseall(item.text)) for item in items if item.kind in (:binding, :other) && !declaration(item)]
+
+"""Add the callable types that those of `statements` that can stand in module `home` call, for their effects alone if they assign a name."""
+function statement_calls!(found::Base.IdSet{Any}, code::Code, home::Module, statements::AbstractVector{Statement})::Nothing
+    path = String.(collect(fullname(home)))
+    for (; item, parsed) in Iterators.filter(statement -> stands_in(statement.item, path), statements)
+        if item.kind == :binding
+            effects!(found, code, home, parsed)
+        else
+            called!(found, code, home, parsed, false)
+        end
+        own_macros!(found, code, home, parsed)
+    end
+    return nothing
 end
 
 """
@@ -218,12 +230,15 @@ end
 own_macros!(::Base.IdSet{Any}, ::Code, ::Module, @nospecialize(::Any))::Nothing = nothing
 
 """
-The callable types that the shared setup `setup` and its inner modules name or invoke as they
-load. They run before each testset that names the setup.
+The callable types that the shared setup `setup`, its inner modules and the scripts that they
+include name or invoke as they load. They run before each testset that names the setup.
 """
 function setup_calls(code::Code, setup::Module)::Base.IdSet{Any}
-    found, name = Base.IdSet{Any}(), nameof(setup)
-    for home in inner_modules([setup])
+    found, name, homes = Base.IdSet{Any}(), nameof(setup), inner_modules([setup])
+    scripts = unique(path for home in homes for path in get(Vector{String}, code.scripts, home))
+    statements = load_statements(code.items[number].item for path in scripts for number in code.files[path])
+    for home in homes
+        statement_calls!(found, code, home, statements)
         load_mentions!(found, code, Assignment[(; owner = home, name)])
         for item in get(Vector{Fallout.Item}, code.loaded, name)
             if in_setup(item) && item.name == String(name) && stands_in(item, String.(collect(fullname(home))))
@@ -237,7 +252,15 @@ end
 """Macros of other packages whose code leaves nothing behind for a test: docstrings and precompile workloads."""
 const LOAD_FREE_MACROS = (Symbol("@doc"), Symbol("@compile_workload"), Symbol("@setup_workload"))
 
-"""Whether `part` runs none of the code that it names: `typeof(f)`, `precompile(f, types)`, or one of `LOAD_FREE_MACROS`."""
+"""Whether `condition` asks if its file is the program that Julia runs: `abspath(PROGRAM_FILE) == @__FILE__`. No file that is included is."""
+function asks_program(condition::Expr)::Bool
+    sides = condition.head == :call && first(condition.args) == :(==) ? condition.args[2:end] : Any[]
+    return any(side -> Meta.isexpr(side, :macrocall) && first(side.args) == Symbol("@__FILE__"), sides) &&
+        any(side -> side == :PROGRAM_FILE || Meta.isexpr(side, :call) && :PROGRAM_FILE in side.args, sides)
+end
+asks_program(@nospecialize(::Any))::Bool = false
+
+"""Whether `part` runs none of the code that it names: `typeof(f)`, `precompile(f, types)`, one of `LOAD_FREE_MACROS`, or the main call of a script (`asks_program`)."""
 function calls_nothing(code::Code, home::Module, part::Expr)::Bool
     if part.head == :call
         callee = resolved(home, first(part.args))
@@ -245,6 +268,8 @@ function calls_nothing(code::Code, home::Module, part::Expr)::Bool
     elseif part.head == :macrocall
         invoked = resolved(home, first(part.args))
         return invoked isa Function && nameof(invoked) in LOAD_FREE_MACROS && !in_code(code, parentmodule(invoked))
+    elseif part.head in (:&&, :if) && length(part.args) == 2
+        return asks_program(first(part.args))
     end
     return false
 end
@@ -880,22 +905,22 @@ end
 """
     script_files(snapshot)
 
-The Julia files of the snapshot that a module in `Main` got a method from: test files, and the
-helpers and scripts that they include. No macro of a test item marks such a helper.
+The Julia files of the snapshot that a module in `Main` got a method from, and those modules: test
+files, and the helpers and scripts that they include. No macro of a test item marks such a helper.
 """
-function script_files(snapshot::Fallout.Snapshot)::Vector{String}
+function script_files(snapshot::Fallout.Snapshot)::Dict{String, Set{Module}}
     root, tracker = realpath(snapshot.root), get(Base.loaded_modules, CODE_TRACKING, nothing)
-    loaded = Set{String}()
+    loaded = Dict{String, Set{Module}}()
     Base.visit(Core.methodtable) do method::Method
         if Base.moduleroot(method.module) === Main
             (; file) = method_place(tracker, method)
             if isfile(file)
-                push!(loaded, Fallout.slashed(relpath(realpath(file), root)))
+                push!(get!(Set{Module}, loaded, Fallout.slashed(relpath(realpath(file), root))), method.module)
             end
         end
         return nothing
     end
-    return filter(in(loaded), Fallout.snapshot_source_files(snapshot, ["."]))
+    return filter!(in(Fallout.snapshot_source_files(snapshot, ["."])) ∘ first, loaded)
 end
 
 """
@@ -954,7 +979,8 @@ function build_latest(
         error("no testset in ", tests, " is called ", join(sort!(collect(unknown)), ", "))
     end
     source_files = Fallout.snapshot_source_files(snapshot, sources)
-    scripts = setdiff(script_files(snapshot), source_files, test_files)
+    loaded = script_files(snapshot)
+    scripts = sort!(collect(setdiff(keys(loaded), source_files, test_files)))
     Fallout.require_committed(root, revision, layout, runner, sources, project; scripts)
     append!(source_files, scripts)
     files = union(source_files, test_files)
@@ -977,7 +1003,11 @@ function build_latest(
         starts[name] = (; instance, setups = used[name])
     end
     items = vcat(located, [Fallout.Located(path, item) for path in source_files for item in parsed[path]])
-    code = Code(package, setups, items, StaticMap.placements_of(root, definitions), world)
+    loaded_by = Dict{Module, Vector{String}}()
+    for path in scripts, home in loaded[path]
+        push!(get!(Vector{String}, loaded_by, home), path)
+    end
+    code = Code(package, setups, items, StaticMap.placements_of(root, definitions), world; scripts = loaded_by)
     graph = CodeGraph(collect(Start, values(starts)), code)
     walks = Dict(name => Threads.@spawn(reached(graph, start.instance)) for (name, start) in starts)
     offsets = StaticMap.source_offsets(definitions)

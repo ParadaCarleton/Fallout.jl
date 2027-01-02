@@ -843,6 +843,39 @@ end
     @test selected_names(root, "scripts/helper.jl", "include(\"limits.jl\")", "include(\"inner.jl\")") == ["f"]
 end
 
+@testset "a changed body in a covered script selects the testsets that run it, and no other user of a setup that includes it" begin
+    root = mktempdir()
+    test_item_fixture(root)
+    write_file(root, "scripts/steps.jl", "first_step() = 1\nsecond_step() = 2\nconst LIMIT = 3\nread_rows() = read(\"data/unread.csv\")\nENV[\"FALLOUT_LIMIT\"] = 1\n")
+    write_file(root, "scripts/all_steps.jl", "include(\"steps.jl\")\nlast_step() = 4\n")
+    write_file(root, "test/step_setups.jl", "@testsetup module Steps\ninclude(\"../scripts/all_steps.jl\")\nend\n@testsetup module Text\nconst TEXT = read(\"../scripts/steps.jl\", String)\nend\n")
+    write_file(root, "test/step_tests.jl", "@testitem \"first\" setup = [Steps] begin\n    Steps.first_step()\nend\n@testitem \"second\" setup = [Steps] begin\n    Steps.second_step()\nend\n@testitem \"text\" setup = [Text] begin\n    Text.TEXT\nend\n")
+    git_run(root, "add", "-A")
+    git_run(root, "commit", "-q", "-m", "steps")
+    commit = strip(git_run(root, "rev-parse", "HEAD"))
+    entry(name::AbstractString, functions::AbstractString)::String = "[testsets.$name]\nstatus = \"ok\"\nms = 1\nfunctions = { $functions }\n"
+    map_text = replace(
+        read(joinpath(root, "map.toml"), String), r"commit = \"\w+\"" => "commit = \"$commit\"",
+        "sources = [\"src\"]" => "sources = [\"src\"]\nscripts = [\"scripts/all_steps.jl\", \"scripts/steps.jl\"]",
+        "[definitions]\n" => "[definitions]\n\"scripts/steps.jl\" = [\"first_step()\", \"second_step()\", \"read_rows()\"]\n\"scripts/all_steps.jl\" = [\"last_step()\"]\n",
+    )
+    write_file(root, "map.toml", map_text * entry("first", "\"scripts/steps.jl\" = \"1\"") * entry("second", "\"scripts/steps.jl\" = \"2\"") * entry("text", ""))
+    steps, users = "scripts/steps.jl", ["first", "second", "text"]
+    @test selected_names(root, steps, "first_step() = 1", "first_step() = 2") == ["first", "text"]
+    @test selected_names(root, steps, "first_step() = 1", "first_step() = 1 # note") == ["text"]
+    @test selected_names(root, "scripts/all_steps.jl", "last_step() = 4", "last_step() = 5") == String[]
+    # Each of these can change how the script loads, and a setup that fails to load fails all its users.
+    for (before, after) in ("first_step()" => "first_step(x::Absent = 1)", "const LIMIT = 3" => "const LIMIT = Absent", "ENV[\"FALLOUT_LIMIT\"] = 1" => "ENV[\"FALLOUT_LIMIT\"] = 2")
+        @test selected_names(root, steps, before, after) == users
+    end
+    @test selected_names(root, "scripts/all_steps.jl", "include(\"steps.jl\")", "include(\"inner.jl\")") == ["first", "second"]
+    # The map knows who runs `read_rows`, but a statement of the script could read the data too.
+    @test selected_names(root, "data/unread.csv", "1", "2") == users
+    # A map without the scripts cannot tell who runs them.
+    write_file(root, "map.toml", replace(read(joinpath(root, "map.toml"), String), r"scripts = .*\n" => ""))
+    @test selected_names(root, steps, "first_step() = 1", "first_step() = 2") == users
+end
+
 @testset "a file with the name of one that the package includes is another file" begin
     root = mktempdir()
     test_item_fixture(root)
