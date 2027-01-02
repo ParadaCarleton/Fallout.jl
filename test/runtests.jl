@@ -1025,6 +1025,11 @@ end
     @test !names_file("read(\"archive/nested/a.csv\")", "data/nested/a.csv")
     @test !names_file("read(\"data/a.csv.bak\")", "data/a.csv")
     @test !names_file("read(\"aa.csv\")", "data/a.csv")
+    # A variable's name is not its text.
+    @test !names_file("read(\"\$a.csv\")", "data/a.csv")
+    @test !names_file("println(\"threads \$threads data \$data\")", "data/a.csv")
+    @test !names_file("println(\"\$data/\$name\")", "data/a.csv")
+    @test names_file("read(\"\$folder/data/\$name\")", "data/a.csv")
 end
 
 @testset "code names a data file by a folder that it can read whole" begin

@@ -1734,8 +1734,8 @@ function SelectionContext(
     )
 end
 
-"The regex text of the folders written before a name in a path."
-const WRITTEN_FOLDERS = "(?<![\\w.-])((?:\\\$?[\\w.-]+/)*)"
+"The regex text of the folders written before a name in a path. The name of a variable in a string (`\$name`) is no part of a path."
+const WRITTEN_FOLDERS = "(?<![\\w.\$-])((?:\\\$?[\\w.-]+/)*)"
 
 """
     names_file(text, path)
