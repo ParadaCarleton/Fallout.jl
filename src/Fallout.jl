@@ -1783,7 +1783,7 @@ function names_folder(text::AbstractString, folders::AbstractVector{<:AbstractSt
 end
 
 "The texts that a file holds if it names one of `paths` by `names_file`."
-function written_names(paths)::Vector{String}
+function written_names(paths::AbstractVector{<:AbstractString})::Vector{String}
     folders = unique(folder for path in paths if !endswith(path, ".jl") for folder in split(dirname(path), '/'; keepempty = false))
     return unique!([String.(basename.(paths)); [folder * ending for folder in folders for ending in FOLDER_ENDS]])
 end
@@ -1871,15 +1871,20 @@ end
 "The `.jl` files of `snapshot` that hold any of `texts`."
 function files_holding(snapshot::Snapshot, texts::AbstractVector{<:AbstractString})::Vector{String}
     patterns = collect(String, Iterators.flatten((("-e", text) for text in texts)))
-    place = isempty(snapshot.revision) ? ["--untracked"] : [snapshot.revision]
-    output = IOBuffer()
-    search = run(pipeline(ignorestatus(`git -C $(snapshot.root) -c core.quotepath=off --no-pager grep -l -F $patterns $place -- "*.jl"`); stdout = output))
-    # `git grep` exits with 1 when nothing matches.
-    if search.exitcode > 1
-        error("git grep failed in ", snapshot.root, " with exit code ", search.exitcode)
-    end
+    # `--untracked` passes over a tracked file that an exclude rule matches, so the tracked files get a search of their own.
+    places = isempty(snapshot.revision) ? [String[], ["--untracked"]] : [[snapshot.revision]]
     prefix = isempty(snapshot.revision) ? "" : string(snapshot.revision, ":")
-    return [String(chopprefix(line, prefix)) for line in eachsplit(String(take!(output)), '\n'; keepempty = false)]
+    found = String[]
+    for place in places
+        output = IOBuffer()
+        search = run(pipeline(ignorestatus(`git -C $(snapshot.root) -c core.quotepath=off --no-pager grep -l -F $patterns $place -- "*.jl"`); stdout = output))
+        # `git grep` exits with 1 when nothing matches.
+        if search.exitcode > 1
+            error("git grep failed in ", snapshot.root, " with exit code ", search.exitcode)
+        end
+        append!(found, (String(chopprefix(line, prefix)) for line in eachsplit(String(take!(output)), '\n'; keepempty = false)))
+    end
+    return unique!(found)
 end
 
 """

@@ -1043,6 +1043,18 @@ end
     @test unnamed.full == ["test/unnamed.csv changed: no code names this file beside the tests"]
 end
 
+@testset "a tracked file that an exclude rule matches still names files" begin
+    root = mktempdir()
+    test_item_fixture(root)
+    write_file(root, "test/untracked.jl", "read(\"data/unread.csv\")\n")
+    holding(text) = Fallout.files_holding(Fallout.Snapshot(root, ""), [text])
+    @test holding("unread.csv") == ["test/untracked.jl"]
+    before = selected_names(root, "data/rows.csv", "1", "2"), selected_names(root, "scripts/inner.jl", "inner() = 1", "inner() = 2")
+    write_file(root, ".git/info/exclude", "*\n")
+    @test isempty(holding("unread.csv")) && holding("inner.jl") == ["scripts/outer.jl"]
+    @test (selected_names(root, "data/rows.csv", "1", "2"), selected_names(root, "scripts/inner.jl", "inner() = 1", "inner() = 2")) == before
+end
+
 @testset "a revision's files come from one read, and each text is parsed once" begin
     root = mktempdir()
     test_item_fixture(root)
